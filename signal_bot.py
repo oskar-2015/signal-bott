@@ -11,7 +11,7 @@ from waitress import serve
 from pyquotex.stable_api import Quotex
 
 from app import app as web_app
-from quotex_manager import copy_manager
+from quotex_manager import copy_manager, guarded_connect, cancel_client_tasks
 from database import get_setting, set_setting, get_secret_setting
 from notify import send_telegram_text, telegram_configured
 import strategies
@@ -19,16 +19,12 @@ import strategies
 NUM_PAIRS = 15
 TRADE_DURATION_MIN = 1
 LEAD_TIME_SEC = 60
-RSI_PERIOD = 14
-EMA_FAST = 9
-EMA_SLOW = 21
 MIN_PAYOUT = 60
-CANDLE_HISTORY_SECONDS = 10800
-MIN_STRENGTH = 12
-RECONNECT_AFTER_SEC = 30 * 60      # نعيد الاتصال كل 30 دقيقة لتجنب انقطاع صامت
+RECONNECT_AFTER_SEC = 6 * 3600     # إعادة الاتصال نادراً؛ نفحص حيوية الاتصال بدلاً من ذلك
 SCAN_PAIRS = 8                    # عدد الأزواج التي تفحصها الاستراتيجيات الجديدة
 SCAN_HISTORY_SECONDS = 4800       # 80 شمعة كافية لمؤشرات الاستراتيجيات
-ASSETS_TTL_SEC = 300              # نخزّن قائمة الأزواج المفتوحة 5 دقائق
+ASSETS_TTL_SEC = 600              # نخزّن قائمة الأزواج المفتوحة 10 دقائق
+IDLE_DISCONNECT_SEC = 300         # لا نبقي اتصالاً مفتوحاً إن لم يكن هناك من يحتاجه
 STRATEGY_COOLDOWN_SEC = 60        # أقل فاصل بين إشارتين لنفس الاستراتيجية
 ASSET_COOLDOWN_SEC = 180          # لا نكرر نفس الزوج لنفس الاستراتيجية قبل 3 دقائق
 SCAN_BUDGET_SEC = 40              # حد أقصى لزمن الفحص حتى لا تتأخر الدخولات
@@ -100,57 +96,6 @@ def load_master_session():
 
 
 # ───────────────────────── التحليل ─────────────────────────
-def clean_candles(candles):
-    items = []
-    for c in candles:
-        try:
-            if isinstance(c, dict):
-                ts = c.get("time") or c.get("timestamp") or c.get("from")
-                close = c.get("close")
-            else:
-                ts, close = c[0], c[2]
-            if ts is not None and close is not None:
-                items.append((int(ts), float(close)))
-        except Exception:
-            continue
-    items = sorted(set(items), key=lambda x: x[0])
-    return [v for _, v in items]
-
-
-def analyze_strength(closes):
-    if len(closes) < max(EMA_SLOW, RSI_PERIOD) + 5:
-        if not closes:
-            return "up", 0
-        up = closes[-1] >= closes[0]
-        return ("up" if up else "down"), 0
-
-    s = pd.Series(closes)
-    ema_fast = s.ewm(span=EMA_FAST, adjust=False).mean()
-    ema_slow = s.ewm(span=EMA_SLOW, adjust=False).mean()
-    delta = s.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.rolling(RSI_PERIOD).mean()
-    avg_loss = loss.rolling(RSI_PERIOD).mean()
-    rs = avg_gain / avg_loss.replace(0, 1e-9)
-    rsi = 100 - (100 / (1 + rs))
-
-    last_rsi = rsi.iloc[-1]
-    ema_diff_pct = abs(ema_fast.iloc[-1] - ema_slow.iloc[-1]) / ema_slow.iloc[-1] * 100
-    direction = "up" if ema_fast.iloc[-1] > ema_slow.iloc[-1] else "down"
-
-    last3 = s.iloc[-3:]
-    confirm_up = last3.iloc[-1] > last3.iloc[0]
-    confirmed = (direction == "up" and confirm_up) or (direction == "down" and not confirm_up)
-    if not confirmed:
-        return direction, 0
-
-    rsi_strength = abs(last_rsi - 50)
-    strength = rsi_strength + (ema_diff_pct * 10)
-    return direction, strength
-
-
-# ───────────────────────── تيليجرام ─────────────────────────
 def send_telegram(asset, direction, entry_time, duration_min):
     if not telegram_configured():
         print("[TG] skipped: missing credentials", flush=True)
@@ -185,13 +130,16 @@ async def connect_client():
         ssid=ssid
     )
     try:
-        check, reason = await asyncio.wait_for(client.connect(), timeout=90)
-    except asyncio.TimeoutError:
-        return None, "timeout"
+        check, reason = await guarded_connect(client, 60)
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
     if not check:
+        try:
+            await client.close()
+        except Exception:
+            pass
+        cancel_client_tasks(client)
         return None, f"rejected: {reason}"
 
     print("✅ signal bot connected successfully", flush=True)
@@ -202,9 +150,10 @@ async def close_client(client):
     if client is None:
         return
     try:
-        await client.close()
-    except Exception:
+        await asyncio.wait_for(client.close(), timeout=8)
+    except BaseException:
         pass
+    cancel_client_tasks(client)
 
 
 async def get_top_open_assets(client, n=NUM_PAIRS, min_payout=MIN_PAYOUT):
@@ -270,15 +219,16 @@ async def fetch_raw(client, asset, seconds):
             return []
 
 
-async def scan_strategies(client, assets, scan_ids, last_fire, last_asset_fire):
-    """يفحص الأزواج مرة واحدة ويطلق أقوى إشارة لكل استراتيجية لها مستخدمون."""
+async def scan_strategies(client, assets, scan_ids, last_fire, last_asset_fire, bot_strategy, telegram_on):
+    """يفحص الأزواج مرة واحدة ويطلق أقوى إشارة لكل استراتيجية لها مستخدمون (أو يعتمدها البوت)."""
     started = time.time()
     best = {}
     scanned = 0
+    history = strategies.history_for(scan_ids, SCAN_HISTORY_SECONDS)
     for name, payout in assets[:SCAN_PAIRS]:
         if time.time() - started > SCAN_BUDGET_SEC:
             break
-        raw = await fetch_raw(client, name, SCAN_HISTORY_SECONDS)
+        raw = await fetch_raw(client, name, history)
         candles = strategies.parse_ohlc(raw)
         scanned += 1
         for sid in scan_ids:
@@ -294,48 +244,23 @@ async def scan_strategies(client, assets, scan_ids, last_fire, last_asset_fire):
             continue
         last_fire[sid] = time.time()
         last_asset_fire[(sid, name)] = time.time()
+        is_bot = (sid == bot_strategy)
+        # مستخدمو «صفقات البوت» ينفذون ما تعتمده استراتيجية البوت
         copy_manager.submit(copy_manager.broadcast_signal(
-            name, res["dir"], strategies.EXPIRY_SECONDS, 0, strategy=sid
+            name, res["dir"], strategies.EXPIRY_SECONDS, 0, strategy=sid, include_bot=is_bot
         ))
         arrow = "صعود" if res["dir"] == "call" else "هبوط"
+        sent = False
+        if is_bot and telegram_on:
+            entry_time = datetime.now().strftime("%H:%M")
+            sent = send_telegram(name, "up" if res["dir"] == "call" else "down", entry_time, max(1, strategies.EXPIRY_SECONDS // 60))
+            report("last_signal", f"{name} — {arrow} — {strategies.name_of(sid)} — {'أُرسلت لتيليجرام' if sent else 'لم تُرسل لتيليجرام'}")
+            report("last_signal_at", datetime.utcnow().isoformat(timespec="seconds"))
         report(f"last_signal_{sid}", f"{name} — {arrow} — {res['why']}")
         report(f"last_signal_{sid}_at", datetime.utcnow().isoformat(timespec="seconds"))
         print(f"[SCAN] {sid}: {name} {res['dir']} score={res['score']:.1f} ({res['why']})", flush=True)
         fired += 1
     print(f"[SCAN] scanned={scanned} strategies={scan_ids} fired={fired} in {time.time() - started:.1f}s", flush=True)
-
-
-async def get_closes(client, asset):
-    try:
-        candles = await asyncio.wait_for(
-            client.get_historical_candles(asset, amount_of_seconds=CANDLE_HISTORY_SECONDS, period=60, max_workers=3),
-            timeout=15
-        )
-    except Exception:
-        try:
-            candles = await asyncio.wait_for(
-                client.get_candles(asset, int(time.time()), CANDLE_HISTORY_SECONDS, 60),
-                timeout=15
-            )
-        except Exception:
-            return []
-    return clean_candles(candles)
-
-
-async def pick_best_signal(client, assets):
-    best = None
-    for name, payout in assets:
-        try:
-            closes = await get_closes(client, name)
-            direction, strength = analyze_strength(closes)
-        except Exception as e:
-            print(f"[PICK] {name} candles error: {e}", flush=True)
-            continue
-        if strength < MIN_STRENGTH:
-            continue
-        if best is None or strength > best[2]:
-            best = (name, payout, strength, direction)
-    return best
 
 
 def backoff_seconds(failures):
@@ -350,10 +275,10 @@ def backoff_seconds(failures):
 
 async def main_loop():
     client = None
-    cycle = 0
     consecutive_failures = 0
     connected_at = 0.0
-    next_bot_at = 0.0
+    last_health = 0.0
+    idle_since = 0.0
     assets_cache = ([], 0.0)
     last_fire, last_asset_fire = {}, {}
     last_scan_minute = -1
@@ -376,21 +301,43 @@ async def main_loop():
                 await asyncio.sleep(min(blocked + 5, 600))
                 continue
 
-            if client is not None and time.time() - connected_at >= RECONNECT_AFTER_SEC:
-                print("[BOT] periodic reconnect", flush=True)
-                await close_client(client)
-                client = None
-
-            # هل هناك عمل مطلوب الآن؟ (لا نتصل بـ Quotex إن لم يكن هناك داعٍ)
+            # ما الذي يحتاجه السيرفر الآن؟
             auto_on = safe_setting("admin_auto_enabled", "1") == "1"
             subs = copy_manager.strategy_subscribers() if auto_on else {}
-            scan_ids = [sid for sid in strategies.SCAN_IDS if subs.get(sid) and strategies.is_enabled(sid)]
-            bot_due = time.time() >= next_bot_at
+            telegram_on = safe_setting("admin_bot_enabled", "1") == "1" and telegram_configured()
+            bot_strategy = strategies.normalize_scan(safe_setting("bot_strategy", ""))
+            bot_needed = (telegram_on or subs.get("bot")) and strategies.is_enabled(bot_strategy)
+            scan_ids = [
+                sid for sid in strategies.SCAN_IDS
+                if strategies.is_enabled(sid) and (subs.get(sid) or (sid == bot_strategy and bot_needed))
+            ]
 
-            if not bot_due and not scan_ids:
-                set_status("يعمل — بانتظار الإشارة التالية")
-                await asyncio.sleep(min(10, max(1, next_bot_at - time.time())))
+            if not scan_ids:
+                # لا أحد يحتاج الفحص: نغلق الاتصال بعد مدة حتى لا نُبقي عبئاً على Quotex
+                if client is not None:
+                    idle_since = idle_since or time.time()
+                    if time.time() - idle_since > IDLE_DISCONNECT_SEC:
+                        print("[BOT] idle — closing Quotex connection", flush=True)
+                        await close_client(client)
+                        client = None
+                        idle_since = 0.0
+                set_status("يعمل — لا يوجد مستخدمون نشطون ولا إرسال تيليجرام الآن")
+                await asyncio.sleep(10)
                 continue
+            idle_since = 0.0
+
+            # فحص حيوية الاتصال بدل إعادة الاتصال الدورية
+            if client is not None and time.time() - last_health > 60:
+                last_health = time.time()
+                alive = False
+                try:
+                    alive = bool(await asyncio.wait_for(client.check_connect(), timeout=8))
+                except Exception:
+                    alive = False
+                if not alive or time.time() - connected_at > RECONNECT_AFTER_SEC:
+                    print("[BOT] connection lost/old — reconnecting", flush=True)
+                    await close_client(client)
+                    client = None
 
             if client is None:
                 _ck, _ss = load_master_session()
@@ -414,9 +361,10 @@ async def main_loop():
                     continue
                 consecutive_failures = 0
                 connected_at = time.time()
+                last_health = time.time()
                 copy_manager.note_connect_ok()
 
-            # قائمة الأزواج المفتوحة (مخزنة 5 دقائق)
+            # قائمة الأزواج المفتوحة (مخزنة 10 دقائق)
             if not assets_cache[0] or time.time() - assets_cache[1] > ASSETS_TTL_SEC:
                 set_status("يفحص الأزواج المفتوحة…")
                 top_assets = await get_top_open_assets(client)
@@ -430,51 +378,17 @@ async def main_loop():
                 assets_cache = (top_assets, time.time())
             top_assets = assets_cache[0]
 
-            # ───── 1) صفقات البوت (إشارة تيليجرام + تنفيذ بعد دقيقة) ─────
-            if bot_due:
-                cycle += 1
-                set_status(f"يعمل — الدورة {cycle}، يبحث عن إشارة")
-                best = await pick_best_signal(client, top_assets)
-                if best is None:
-                    set_status("يعمل — لا توجد إشارة قوية في هذه الدورة")
-                    next_bot_at = time.time() + LEAD_TIME_SEC
-                else:
-                    asset, payout, strength, direction = best
-                    print(f"[BOT] SIGNAL: {asset} {direction} strength={strength:.2f} payout={payout}", flush=True)
-
-                    entry_time = (datetime.now() + timedelta(seconds=LEAD_TIME_SEC)).strftime("%H:%M")
-                    sent = False
-                    if safe_setting("admin_bot_enabled", "1") == "1":
-                        sent = send_telegram(asset, direction, entry_time, TRADE_DURATION_MIN)
-                    else:
-                        print("[BOT] telegram disabled by admin", flush=True)
-
-                    if auto_on and strategies.is_enabled("bot"):
-                        trade_dir = "call" if direction == "up" else "put"
-                        copy_manager.submit(copy_manager.broadcast_signal(
-                            asset, trade_dir, TRADE_DURATION_MIN * 60, LEAD_TIME_SEC, strategy="bot"
-                        ))
-                    else:
-                        print("[BOT] auto trading disabled by admin", flush=True)
-
-                    arrow = "صعود" if direction == "up" else "هبوط"
-                    report("last_signal", f"{asset} — {arrow} — {'أُرسلت لتيليجرام' if sent else 'لم تُرسل لتيليجرام'}")
-                    report("last_signal_at", datetime.utcnow().isoformat(timespec="seconds"))
-                    next_bot_at = time.time() + TRADE_DURATION_MIN * 60 + LEAD_TIME_SEC
-
-            # ───── 2) الاستراتيجيات الجديدة (فحص مرة كل شمعة جديدة) ─────
-            if scan_ids:
-                sec = time.time() % 60
-                minute = int(time.time() // 60)
-                if minute == last_scan_minute or not (2 <= sec <= 28):
-                    wait = (62 - sec) % 60 if minute == last_scan_minute or sec > 28 else 2 - sec
-                    await asyncio.sleep(max(1, min(wait, 60)))
-                if int(time.time() // 60) != last_scan_minute:
-                    last_scan_minute = int(time.time() // 60)
-                    set_status(f"يفحص الاستراتيجيات ({len(scan_ids)}) على {min(len(top_assets), SCAN_PAIRS)} أزواج")
-                    await scan_strategies(client, top_assets, scan_ids, last_fire, last_asset_fire)
-            else:
-                await asyncio.sleep(2)
+            # فحص الاستراتيجيات مرة كل شمعة جديدة
+            sec = time.time() % 60
+            minute = int(time.time() // 60)
+            if minute == last_scan_minute or not (2 <= sec <= 28):
+                wait = (62 - sec) % 60 if minute == last_scan_minute or sec > 28 else 2 - sec
+                set_status(f"يعمل — يراقب {len(scan_ids)} استراتيجية، بانتظار الفرصة")
+                await asyncio.sleep(max(1, min(wait, 60)))
+            if int(time.time() // 60) != last_scan_minute:
+                last_scan_minute = int(time.time() // 60)
+                set_status(f"يفحص الاستراتيجيات ({len(scan_ids)}) على {min(len(top_assets), SCAN_PAIRS)} أزواج")
+                await scan_strategies(client, top_assets, scan_ids, last_fire, last_asset_fire, bot_strategy, telegram_on)
 
         except Exception as e:
             consecutive_failures += 1
@@ -489,25 +403,10 @@ async def main_loop():
 if __name__ == "__main__":
     copy_manager.start_background_loop()
     keep_alive()
-
-    signals_enabled = os.environ.get("ENABLE_SIGNALS", "false").lower() == "true"
-
-    if not signals_enabled:
-        print("=" * 70, flush=True)
-        print("ℹ️  Signal bot DISABLED (ENABLE_SIGNALS != true)", flush=True)
-        print("ℹ️  Web + copy trading still work normally", flush=True)
-        print("=" * 70, flush=True)
-        set_status("متوقف — ENABLE_SIGNALS ليست true في Render")
-        try:
-            while True:
-                time.sleep(3600)
-        except KeyboardInterrupt:
-            pass
-    else:
-        print("=" * 70, flush=True)
-        print("✅ Signal bot ENABLED", flush=True)
-        print("=" * 70, flush=True)
-        try:
-            asyncio.run(main_loop())
-        except KeyboardInterrupt:
-            print("stopped")
+    print("=" * 70, flush=True)
+    print("✅ Signal bot started (الإيقاف والتشغيل من لوحة المشرف)", flush=True)
+    print("=" * 70, flush=True)
+    try:
+        asyncio.run(main_loop())
+    except KeyboardInterrupt:
+        print("stopped")

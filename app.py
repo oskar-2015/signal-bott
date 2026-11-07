@@ -236,6 +236,7 @@ def build_user_info(key):
         "selected_strategies": strategies.parse_list(user.get("strategy")),
         "strategies": strategies.public_list(),
         "rest_mode": get_setting("quotex_rest", "0") == "1",
+        "qx_block_min": (copy_manager.rate_limit_remaining() // 60 + 1) if copy_manager.rate_limit_remaining() > 0 else 0,
         "last_event_id": last_event_id(user["id"]),
         "background_version": get_setting("app_background_version", "0"),
     }
@@ -835,7 +836,7 @@ def system_status():
         "master_linked": master_linked,
         "master_account": _safe_setting("master_account_type", "demo"),
         "telegram_ok": telegram_configured(),
-        "signals_env": os.environ.get("ENABLE_SIGNALS", "false").lower() == "true",
+        "signals_env": True,   # لم يعد هناك متغير ENABLE_SIGNALS؛ التحكم من لوحة المشرف
         "bot_status": _safe_setting("bot_status", ""),
         "bot_status_at": _safe_setting("bot_status_at", ""),
         "last_signal": _safe_setting("last_signal", ""),
@@ -879,6 +880,7 @@ def admin_panel():
         admin_auto_enabled=get_setting("admin_auto_enabled", "1") == "1",
         admin_bot_enabled=get_setting("admin_bot_enabled", "1") == "1",
         rest_mode=get_setting("quotex_rest", "0") == "1",
+        bot_strategy=strategies.normalize_scan(get_setting("bot_strategy", "")),
         has_background=bool(get_setting("app_background", "")),
         strategy_list=strategies.public_list(),
         strategy_counts=copy_manager.strategy_subscribers(),
@@ -1022,8 +1024,34 @@ def _stop_all_users(notification):
 def _set_rest(enabled):
     set_setting("quotex_rest", "1" if enabled else "0")
     if enabled:
+        try:
+            copy_manager.submit(copy_manager.drop_all())      # نغلق كل اتصالات المتابعين فوراً
+        except Exception:
+            pass
         return _stop_all_users("🛠️ السيرفر في وضع الراحة مؤقتاً. أُوقف التداول وسيُعاد فتحه من المدير لاحقاً.")
     return 0
+
+
+@app.route("/admin/set_bot_strategy", methods=["POST"])
+@admin_required
+def admin_set_bot_strategy():
+    sid = request.form.get("strategy", "")
+    if sid not in strategies.SCAN_IDS:
+        flash("استراتيجية غير معروفة", "error")
+        return _back("strategies")
+    set_setting("bot_strategy", sid)
+    flash(f"✅ البوت سيعمل الآن على استراتيجية «{strategies.name_of(sid)}» ويرسل إشاراتها لتيليجرام", "success")
+    return _back("strategies")
+
+
+@app.route("/api/admin/set_bot_strategy", methods=["POST"])
+@admin_api
+def api_admin_set_bot_strategy():
+    sid = str((request.get_json(silent=True) or {}).get("strategy", ""))
+    if sid not in strategies.SCAN_IDS:
+        return jsonify({"ok": False, "error": "استراتيجية غير معروفة"}), 400
+    set_setting("bot_strategy", sid)
+    return jsonify({"ok": True, "bot_strategy": sid})
 
 
 @app.route("/admin/toggle_rest", methods=["POST"])

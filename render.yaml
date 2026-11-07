@@ -15,8 +15,6 @@ services:
         sync: false
       - key: FLASK_SECRET_KEY
         generateValue: true
-      - key: ENABLE_SIGNALS
-        value: "true"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
