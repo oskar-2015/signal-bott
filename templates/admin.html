@@ -287,6 +287,19 @@
   {# ================= الاستراتيجيات ================= #}
   {% if tab == 'strategies' %}
   <section class="card">
+    <h2>استراتيجية البوت (تيليجرام)</h2>
+    <p class="sub">البوت يفحص السوق بهذه الاستراتيجية ويرسل إشاراتها إلى القناة، وينفّذها مستخدمو «صفقات البوت».</p>
+    <form action="/admin/set_bot_strategy" method="POST" style="display:flex;flex-direction:column;gap:10px">
+      {% for s in strategy_list if s.scan %}
+      <label class="switch-row" style="cursor:pointer">
+        <div><div class="t">{{ s.icon }} {{ s.name }}</div><div class="d">{{ s.tagline }}</div></div>
+        <input type="radio" name="strategy" value="{{ s.id }}" {% if s.id == bot_strategy %}checked{% endif %} style="width:22px;height:22px">
+      </label>
+      {% endfor %}
+      <button class="btn primary" type="submit">اعتماد استراتيجية البوت</button>
+    </form>
+  </section>
+  <section class="card">
     <h2>الاستراتيجيات</h2>
     <p class="sub">كل مستخدم يختار استراتيجيته الخاصة. تعطيل استراتيجية هنا يوقف من يستخدمها فقط ويصلهم إشعار.</p>
     {% for s in strategy_list %}
