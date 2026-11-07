@@ -1,0 +1,176 @@
+
+<style>
+#hacker-bg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  pointer-events: none;
+  background: #020609;
+}
+body {
+  background: #020609 !important;
+}
+</style>
+
+<canvas id="hacker-bg"></canvas>
+
+<script>
+(() => {
+  const canvas = document.getElementById("hacker-bg");
+  const ctx = canvas.getContext("2d");
+
+  let w, h, nodes = [], drops = [], time = 0;
+  const chars = "01ABCDEF<>/{}[]#$%";
+
+  function resize() {
+    w = innerWidth;
+    h = innerHeight;
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    nodes = Array.from({length: 100}, () => ({
+      x: Math.random() * w,
+      y: Math.random() * h,
+      vx: (Math.random() - .5) * .65,
+      vy: (Math.random() - .5) * .65,
+      r: Math.random() * 2 + 1
+    }));
+
+    drops = Array.from(
+      {length: Math.ceil(w / 17)},
+      () => ({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        speed: Math.random() * 3 + 1,
+        length: Math.random() * 12 + 5
+      })
+    );
+  }
+
+  function network() {
+    nodes.forEach((a, i) => {
+      a.x += a.vx;
+      a.y += a.vy;
+
+      if (a.x < 0 || a.x > w) a.vx *= -1;
+      if (a.y < 0 || a.y > h) a.vy *= -1;
+
+      nodes.slice(i + 1).forEach(b => {
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const d = Math.hypot(dx, dy);
+
+        if (d < 145) {
+          ctx.strokeStyle =
+            `rgba(0,255,140,${(1-d/145)*.4})`;
+          ctx.lineWidth = .8;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      });
+
+      ctx.shadowBlur = 12;
+      ctx.shadowColor = "#00ff99";
+      ctx.fillStyle = "#00ff99";
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, a.r, 0, Math.PI*2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    });
+  }
+
+  function matrix() {
+    ctx.font = "12px monospace";
+
+    drops.forEach(d => {
+      for (let i = 0; i < d.length; i++) {
+        const y = d.y - i * 15;
+        ctx.fillStyle = i === 0
+          ? "#baffdc"
+          : `rgba(0,255,120,${.65*(1-i/d.length)})`;
+
+        ctx.fillText(
+          chars[Math.floor(Math.random()*chars.length)],
+          d.x, y
+        );
+      }
+
+      d.y += d.speed;
+
+      if (d.y - d.length*15 > h) {
+        d.y = -Math.random()*h;
+        d.x = Math.random()*w;
+      }
+    });
+  }
+
+  function radar() {
+    const radius = Math.min(w,h)*.38;
+    const x = w/2, y = h/2;
+
+    ctx.strokeStyle = "rgba(0,255,170,.10)";
+    for (let i=1; i<=4; i++) {
+      ctx.beginPath();
+      ctx.arc(x,y,radius*i/4,0,Math.PI*2);
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.rotate(time*.0005);
+
+    const g = ctx.createLinearGradient(0,0,radius,0);
+    g.addColorStop(0,"rgba(0,255,150,.25)");
+    g.addColorStop(1,"rgba(0,255,150,0)");
+
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0,0);
+    ctx.arc(0,0,radius,-.3,.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function scan() {
+    const y = (time*.045)%(h+100)-50;
+    const g = ctx.createLinearGradient(0,y-35,0,y+35);
+    g.addColorStop(0,"transparent");
+    g.addColorStop(.5,"rgba(0,255,150,.10)");
+    g.addColorStop(1,"transparent");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,y-35,w,70);
+  }
+
+  function animate(t) {
+    if (document.hidden) return;
+
+    time = t;
+    ctx.clearRect(0,0,w,h);
+
+    ctx.fillStyle = "#020609";
+    ctx.fillRect(0,0,w,h);
+
+    radar();
+    matrix();
+    network();
+    scan();
+
+    requestAnimationFrame(animate);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) requestAnimationFrame(animate);
+  });
+
+  addEventListener("resize", resize);
+  resize();
+  requestAnimationFrame(animate);
+})();
+</script>
