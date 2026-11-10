@@ -27,8 +27,8 @@ STRATEGIES = [
         "name": "صفقات البوت",
         "icon": "🤖",
         "tagline": "نفس إشارات قناة تيليجرام",
-        "desc": "ينفّذ حسابك إشارة البوت المرسلة للقناة بعد دقيقة من إرسالها، على أقوى زوج في السوق وقت الإشارة.",
-        "tags": ["صفقة 1 دقيقة", "إشارة كل دقيقتين تقريباً"],
+        "desc": "ينفّذ حسابك نفس إشارات البوت المرسلة إلى قناة تيليجرام، وهي صادرة عن الاستراتيجية التي يعتمدها المشرف للبوت.",
+        "tags": ["صفقة 1 دقيقة", "يتبع استراتيجية البوت"],
         "scan": False,
     },
     {
@@ -59,483 +59,22 @@ STRATEGIES = [
         "scan": True,
     },
     {
-# ──────────── ORDER BLOCK PRO+ (SMC + INDICATORS) ─────────────
-
-WAKER_THRESHOLD = 60
-
-
-def _ob_adx(df, n=14):
-    h, l, c = df["h"], df["l"], df["c"]
-    up = h.diff()
-    down = -l.diff()
-
-    plus_dm = up.where((up > down) & (up > 0), 0.0)
-    minus_dm = down.where((down > up) & (down > 0), 0.0)
-
-    prev = c.shift(1)
-    tr = pd.concat([
-        h - l,
-        (h - prev).abs(),
-        (l - prev).abs()
-    ], axis=1).max(axis=1)
-
-    atr = tr.ewm(alpha=1/n, adjust=False).mean().replace(0, np.nan)
-
-    plus_di = 100 * plus_dm.ewm(alpha=1/n, adjust=False).mean() / atr
-    minus_di = 100 * minus_dm.ewm(alpha=1/n, adjust=False).mean() / atr
-
-    dx = 100 * (plus_di - minus_di).abs() / (
-        plus_di + minus_di
-    ).replace(0, np.nan)
-
-    adx = dx.ewm(alpha=1/n, adjust=False).mean()
-
-    return float(adx.iloc[-1]) if (
-        len(adx) and np.isfinite(adx.iloc[-1])
-    ) else 0.0
-
-
-def _ob_stoch(df, n=14, smooth=3):
-    lo = df["l"].rolling(n).min()
-    hi = df["h"].rolling(n).max()
-
-    raw = 100 * (df["c"] - lo) / (hi - lo).replace(0, np.nan)
-
-    k = raw.rolling(smooth).mean()
-    d = k.rolling(smooth).mean()
-
-    if (
-        len(k) < 2
-        or not np.isfinite(k.iloc[-2:]).all()
-        or not np.isfinite(d.iloc[-2:]).all()
-    ):
-        return 50.0, False, False
-
-    cross_up = (
-        k.iloc[-2] <= d.iloc[-2]
-        and k.iloc[-1] > d.iloc[-1]
-    )
-
-    cross_down = (
-        k.iloc[-2] >= d.iloc[-2]
-        and k.iloc[-1] < d.iloc[-1]
-    )
-
-    return float(k.iloc[-1]), bool(cross_up), bool(cross_down)
-
-
-def _waker_block(df):
-    """
-    ORDER BLOCK PRO+
-    SMC + ICT + EMA + MACD + RSI + ADX + STOCHASTIC
-    ATR + BOLLINGER + LIQUIDITY SWEEP
-
-    لا توجد إشارة إلا بعد:
-    1- كسر الهيكل بإغلاق.
-    2- وجود أوردر بلوك صالح.
-    3- إعادة اختبار بالذيل.
-    4- شمعة رفض مؤكدة.
-    """
-
-    if len(df) < 70:
-        return None
-
-    o, h, l, c = (
-        df["o"], df["h"], df["l"], df["c"]
-    )
-
-    i = len(df) - 1
-    price = float(c.iloc[i])
-
-    # 1. ATR
-    prev_c = c.shift(1)
-
-    tr = pd.concat([
-        h - l,
-        (h - prev_c).abs(),
-        (l - prev_c).abs()
-    ], axis=1).max(axis=1)
-
-    atr_s = tr.ewm(alpha=1/14, adjust=False).mean()
-    atr_now = float(atr_s.iloc[i])
-
-    if not np.isfinite(atr_now) or atr_now <= 0:
-        return None
-
-    # 2. البحث عن Order Block مع BOS مؤكد بالإغلاق
-    candidate = None
-    start = max(15, i - 22)
-
-    for j in range(i - 2, start - 1, -1):
-
-        prior_high = float(h.iloc[j-12:j].max())
-        prior_low = float(l.iloc[j-12:j].min())
-
-        body = abs(float(c.iloc[j]) - float(o.iloc[j]))
-        atr_j = float(atr_s.iloc[j])
-
-        if (
-            not np.isfinite(atr_j)
-            or atr_j <= 0
-            or body < atr_j
-        ):
-            continue
-
-        bullish_impulse = (
-            float(c.iloc[j]) > float(o.iloc[j])
-            and float(c.iloc[j]) > prior_high
-        )
-
-        bearish_impulse = (
-            float(c.iloc[j]) < float(o.iloc[j])
-            and float(c.iloc[j]) < prior_low
-        )
-
-        if not (bullish_impulse or bearish_impulse):
-            continue
-
-        # الشمعة المعاكسة قبل الاندفاع
-        prev_o = float(o.iloc[j-1])
-        prev_close = float(c.iloc[j-1])
-
-        if bullish_impulse and prev_close < prev_o:
-
-            direction = "CALL"
-            zone_top = prev_o
-            zone_bottom = float(l.iloc[j-1])
-
-            fvg = (
-                float(l.iloc[j+1])
-                > float(h.iloc[j-1])
-            )
-
-        elif bearish_impulse and prev_close > prev_o:
-
-            direction = "PUT"
-            zone_top = float(h.iloc[j-1])
-            zone_bottom = prev_o
-
-            fvg = (
-                float(h.iloc[j+1])
-                < float(l.iloc[j-1])
-            )
-
-        else:
-            continue
-
-        if zone_top <= zone_bottom:
-            continue
-
-        # يجب أن يلمس الذيل المنطقة الحالية
-        latest_low = float(l.iloc[i])
-        latest_high = float(h.iloc[i])
-
-        if not (
-            latest_low <= zone_top + atr_now * 0.05
-            and latest_high >= zone_bottom - atr_now * 0.05
-        ):
-            continue
-
-        candidate = {
-            "direction": direction,
-            "impulse": j,
-            "top": zone_top,
-            "bottom": zone_bottom,
-            "fvg": bool(fvg),
-        }
-
-        break
-
-    if candidate is None:
-        return None
-
-    bias = candidate["direction"]
-    zone_top = candidate["top"]
-    zone_bottom = candidate["bottom"]
-    impulse = candidate["impulse"]
-
-    # 3. صلاحية المنطقة
-    if i - impulse > 20:
-        return None
-
-    between = df.iloc[impulse + 2:i]
-
-    if len(between):
-
-        if bias == "CALL" and (
-            between["c"] < zone_bottom
-        ).any():
-            return None
-
-        if bias == "PUT" and (
-            between["c"] > zone_top
-        ).any():
-            return None
-
-    # 4. إعادة الاختبار بالذيل
-    op = float(o.iloc[i])
-    cl = float(c.iloc[i])
-    hi = float(h.iloc[i])
-    lo = float(l.iloc[i])
-
-    candle_range = max(hi - lo, 1e-12)
-
-    lower_wick = min(op, cl) - lo
-    upper_wick = hi - max(op, cl)
-
-    tolerance = atr_now * 0.05
-
-    wick_retest = (
-        lo <= zone_top + tolerance
-        and hi >= zone_bottom - tolerance
-    )
-
-    if not wick_retest:
-        return None
-
-    # 5. شمعة الرفض
-    if bias == "CALL":
-
-        rejection = (
-            cl > op
-            and cl >= zone_top
-            and lower_wick / candle_range >= 0.30
-        )
-
-        invalid = cl <= zone_bottom
-
-    else:
-
-        rejection = (
-            cl < op
-            and cl <= zone_bottom
-            and upper_wick / candle_range >= 0.30
-        )
-
-        invalid = cl >= zone_top
-
-    if invalid or not rejection:
-        return None
-
-    # 6. EMA 20 / EMA 50
-    ema20 = _ema(c, 20)
-    ema50 = _ema(c, 50)
-
-    if bias == "CALL":
-
-        trend_ok = (
-            ema20.iloc[i] > ema50.iloc[i]
-            and ema50.iloc[i] > ema50.iloc[i-4]
-        )
-
-    else:
-
-        trend_ok = (
-            ema20.iloc[i] < ema50.iloc[i]
-            and ema50.iloc[i] < ema50.iloc[i-4]
-        )
-
-    # 7. MACD
-    macd_line = _ema(c, 12) - _ema(c, 26)
-    macd_signal = _ema(macd_line, 9)
-    macd_hist = macd_line - macd_signal
-
-    if bias == "CALL":
-
-        macd_ok = (
-            macd_hist.iloc[i] > 0
-            and macd_hist.iloc[i] > macd_hist.iloc[i-1]
-        )
-
-    else:
-
-        macd_ok = (
-            macd_hist.iloc[i] < 0
-            and macd_hist.iloc[i] < macd_hist.iloc[i-1]
-        )
-
-    # 8. RSI 14
-    rsi_v = float(_rsi(c, 14).iloc[i])
-
-    rsi_ok = (
-        50 <= rsi_v <= 72
-        if bias == "CALL"
-        else 28 <= rsi_v <= 50
-    )
-
-    # 9. ADX + DI
-    adx_v = _ob_adx(df, 14)
-
-    up_move = h.diff()
-    down_move = -l.diff()
-
-    plus_dm = up_move.where(
-        (up_move > down_move) & (up_move > 0),
-        0.0
-    )
-
-    minus_dm = down_move.where(
-        (down_move > up_move) & (down_move > 0),
-        0.0
-    )
-
-    atr_di = tr.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean().replace(0, np.nan)
-
-    plus_di = (
-        100 * plus_dm.ewm(
-            alpha=1/14, adjust=False
-        ).mean() / atr_di
-    )
-
-    minus_di = (
-        100 * minus_dm.ewm(
-            alpha=1/14, adjust=False
-        ).mean() / atr_di
-    )
-
-    di_plus_now = (
-        float(plus_di.iloc[i])
-        if np.isfinite(plus_di.iloc[i])
-        else np.nan
-    )
-
-    di_minus_now = (
-        float(minus_di.iloc[i])
-        if np.isfinite(minus_di.iloc[i])
-        else np.nan
-    )
-
-    if (
-        not np.isfinite(di_plus_now)
-        or not np.isfinite(di_minus_now)
-    ):
-        di_ok = False
-
-    elif bias == "CALL":
-        di_ok = di_plus_now > di_minus_now
-
-    else:
-        di_ok = di_minus_now > di_plus_now
-
-    adx_ok = adx_v >= 15 and di_ok
-
-    # 10. Stochastic
-    stoch_v, stoch_up, stoch_down = _ob_stoch(df)
-
-    stoch_ok = (
-        stoch_up or stoch_v >= 50
-        if bias == "CALL"
-        else stoch_down or stoch_v <= 50
-    )
-
-    # 11. Fair Value Gap
-    fvg_ok = candidate["fvg"]
-
-    # 12. Liquidity Sweep
-    prior_low = float(l.iloc[i-10:i].min())
-    prior_high = float(h.iloc[i-10:i].max())
-
-    sweep_ok = (
-        lo < prior_low and cl > prior_low
-        if bias == "CALL"
-        else hi > prior_high and cl < prior_high
-    )
-
-    # 13. Bollinger Bands
-    bb_std = c.rolling(20).std(ddof=0)
-
-    bb_width_pct = float(
-        4 * bb_std.iloc[i] / max(abs(price), 1e-12) * 100
-    )
-
-    volatility_ok = (
-        np.isfinite(bb_width_pct)
-        and bb_width_pct >= 0.015
-    )
-
-    # 14. ICT Premium / Discount
-    range_high = float(
-        h.iloc[max(0, i-49):i].max()
-    )
-
-    range_low = float(
-        l.iloc[max(0, i-49):i].min()
-    )
-
-    equilibrium = (range_high + range_low) / 2
-
-    premium_discount_ok = (
-        price <= equilibrium
-        if bias == "CALL"
-        else price >= equilibrium
-    )
-
-    # 15. تقييم اجتماع الشروط
-    score = 20
-
-    score += 10 if trend_ok else 0
-    score += 10 if macd_ok else 0
-    score += 8 if rsi_ok else 0
-    score += 8 if adx_ok else 0
-    score += 6 if stoch_ok else 0
-    score += 5 if fvg_ok else 0
-    score += 5 if sweep_ok else 0
-    score += 4 if volatility_ok else 0
-    score += 5 if premium_discount_ok else 0
-
-    score = int(min(score, 100))
-
-    if score < WAKER_THRESHOLD:
-        return None
-
-    confirmations = []
-
-    if trend_ok:
-        confirmations.append("EMA20/50")
-
-    if macd_ok:
-        confirmations.append("MACD")
-
-    if rsi_ok:
-        confirmations.append("RSI")
-
-    if adx_ok:
-        confirmations.append("ADX/DI")
-
-    if stoch_ok:
-        confirmations.append("Stochastic")
-
-    if fvg_ok:
-        confirmations.append("FVG")
-
-    if sweep_ok:
-        confirmations.append("Liquidity Sweep")
-
-    if volatility_ok:
-        confirmations.append("Bollinger")
-
-    if premium_discount_ok:
-        confirmations.append("Premium/Discount")
-
-    why = (
-        "ORDER BLOCK PRO+ | BOS بإغلاق | "
-        "Wick Retest + Rejection | "
-        + ("صاعد" if bias == "CALL" else "هابط")
-        + " | تأكيد: "
-        + ", ".join(confirmations)
-    )
-
-    return {
-        "dir": "call" if bias == "CALL" else "put",
-        "score": score,
-        "why": why
-    }
-
-# ───────────── END ORDER BLOCK PRO+ ─────────────
-
+        "id": "waker_block",
+        "name": "ووكر بلوك",
+        "icon": "🧱",
+        "tagline": "أوردر بلوك + كسر الهيكل + إعادة اختبار",
+        "desc": "يجمع خمسة شروط في قرار واحد: منطقة أوردر بلوك، وكسر هيكل السوق، وإعادة اختبار المنطقة، وزخم السعر، وRSI. لا يدخل إلا إذا اجتمعت الشروط بدرجة كافية.",
+        "tags": ["صفقة 1 دقيقة", "يعتمد على هيكل السوق"],
+        "scan": True,
+    },
+    {
+        "id": "opportunity",
+        "name": "اصطياد الفرص",
+        "icon": "🎯",
+        "tagline": "تأكيد 5 من 8 مؤشرات + اتجاه",
+        "desc": "يجمع ثمانية شروط (RSI وMACD وستوكاستك وبولينجر وADX والاتجاه وأوردر بلوك والكسر الكاذب) ولا يدخل إلا إذا تحقق 5 منها على الأقل مع دعم/مقاومة واتجاه واضح. يتأنى كثيراً قبل أن يدخل.",
+        "tags": ["صفقة 1 دقيقة", "تأكيد متعدد المؤشرات"],
+        "scan": True,
     },
 ]
 
@@ -569,6 +108,11 @@ def join_list(items):
     return ",".join(parse_list(items))
 
 
+def normalize_scan(sid):
+    """استراتيجية البوت يجب أن تكون من الاستراتيجيات القابلة للفحص."""
+    return sid if sid in SCAN_IDS else (SCAN_IDS[0] if SCAN_IDS else DEFAULT_STRATEGY)
+
+
 def is_enabled(sid):
     """هل فعّل المشرف هذه الاستراتيجية؟ (الافتراضي: نعم)."""
     try:
@@ -581,7 +125,7 @@ def public_list():
     """القائمة كما تُعرض للمستخدم والمشرف."""
     out = []
     for s in STRATEGIES:
-        item = {k: s[k] for k in ("id", "name", "icon", "tagline", "desc", "tags")}
+        item = {k: s[k] for k in ("id", "name", "icon", "tagline", "desc", "tags", "scan")}
         item["enabled"] = is_enabled(s["id"])
         out.append(item)
     return out
@@ -872,11 +416,143 @@ def _waker_block(df):
     return {"dir": "call" if bias == "CALL" else "put", "score": final, "why": why}
 
 
+# ───────────────────────── اصطياد الفرص (Op Sniper) ─────────────────────────
+OPP_MIN_SCORE = 5
+HISTORY_SECONDS = {"opportunity": 12600}     # 210 شمعة لمتوسط EMA 200
+
+
+def history_for(ids, base=4800):
+    return max([base] + [HISTORY_SECONDS.get(i, 0) for i in ids])
+
+
+def _rma(s, n):
+    return s.ewm(alpha=1.0 / n, adjust=False).mean()
+
+
+def _rsi_wilder(c, n):
+    d = c.diff()
+    up, dn = d.clip(lower=0), (-d).clip(lower=0)
+    rs = _rma(up, n) / _rma(dn, n).replace(0, np.nan)
+    out = 100 - 100 / (1 + rs)
+    return out.fillna(50.0)
+
+
+def _pivots(df, L):
+    h, l = df["h"].values, df["l"].values
+    n = len(df)
+    res, sup = np.full(n, np.nan), np.full(n, np.nan)
+    cr = cs = np.nan
+    for i in range(n):
+        j = i - L
+        if j >= L:
+            if h[j] >= h[j - L: j + L + 1].max():
+                cr = h[j]
+            if l[j] <= l[j - L: j + L + 1].min():
+                cs = l[j]
+        res[i], sup[i] = cr, cs
+    return res, sup
+
+
+def _opportunity(df):
+    n = len(df)
+    if n < 120:
+        return None
+    c, o, h, l = df["c"], df["o"], df["h"], df["l"]
+    cv, ov, hv, lv = c.values, o.values, h.values, l.values
+    i = n - 1
+
+    rsi1, rsi2 = _rsi_wilder(c, 7).values, _rsi_wilder(c, 14).values
+    ema20, ema50, ema200 = (_ema(c, k).values for k in (20, 50, 200))
+    macd = (_ema(c, 12) - _ema(c, 26))
+    sig = _ema(macd, 9)
+    hist = (macd - sig).values
+    macd_v, sig_v = macd.values, sig.values
+
+    ll, hh = l.rolling(14).min(), h.rolling(14).max()
+    stoch = 100 * (c - ll) / (hh - ll).replace(0, np.nan)
+    k = stoch.rolling(3).mean()
+    d = k.rolling(3).mean()
+    kv, dv = k.values, d.values
+
+    basis = c.rolling(20).mean()
+    dev = 2.0 * c.rolling(20).std(ddof=0)
+    basis_v, upper_v, lower_v = basis.values, (basis + dev).values, (basis - dev).values
+
+    # ADX (ويلدر)
+    prev_c = c.shift(1)
+    tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    up_move, down_move = h.diff(), -l.diff()
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=df.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=df.index)
+    atr14 = _rma(tr, 14).replace(0, np.nan)
+    di_p, di_m = 100 * _rma(plus_dm, 14) / atr14, 100 * _rma(minus_dm, 14) / atr14
+    dx = 100 * (di_p - di_m).abs() / (di_p + di_m).replace(0, np.nan)
+    adx = _rma(dx.fillna(0), 14).values
+
+    res, sup = _pivots(df, 15)
+    R, S = res[i], sup[i]
+    Rp, Sp = res[i - 1], sup[i - 1]
+
+    def ok(*vals):
+        return all(np.isfinite(v) for v in vals)
+
+    if not ok(ema200[i], ema50[i], ema20[i], rsi2[i], macd_v[i], kv[i], dv[i], basis_v[i], adx[i]):
+        return None
+
+    trend_up = cv[i] > ema200[i] and ema20[i] > ema50[i]
+    trend_dn = cv[i] < ema200[i] and ema20[i] < ema50[i]
+
+    bull_ob = lv[i - 1] < lv[i - 2] and cv[i - 1] < ov[i - 1] and cv[i] > ov[i] and cv[i] > hv[i - 1]
+    bear_ob = hv[i - 1] > hv[i - 2] and cv[i - 1] > ov[i - 1] and cv[i] < ov[i] and cv[i] < lv[i - 1]
+
+    has_r, has_s = ok(R, Rp), ok(S, Sp)
+    break_res = has_r and cv[i] > R and cv[i - 1] <= Rp
+    retest_res = ok(R) and cv[i] <= R * 1.005 and cv[i] >= R * 0.995 and cv[i - 1] > R
+    false_res = ok(R) and hv[i] > R and cv[i] < R and cv[i] < ov[i]
+    break_sup = has_s and cv[i] < S and cv[i - 1] >= Sp
+    retest_sup = ok(S) and cv[i] >= S * 0.995 and cv[i] <= S * 1.005 and cv[i - 1] < S
+    false_sup = ok(S) and lv[i] < S and cv[i] > S and cv[i] > ov[i]
+
+    adx_trend = adx[i] > 20
+    buy_checks = [
+        30 < rsi2[i] < 70 and rsi1[i] > rsi1[i - 1],
+        macd_v[i] > sig_v[i] and hist[i] > hist[i - 1],
+        kv[i] > dv[i] and kv[i] < 80,
+        cv[i] <= lower_v[i] or (cv[i] > basis_v[i] and cv[i - 1] < basis_v[i]),
+        adx_trend, trend_up, bull_ob, false_sup,
+    ]
+    sell_checks = [
+        30 < rsi2[i] < 70 and rsi1[i] < rsi1[i - 1],
+        macd_v[i] < sig_v[i] and hist[i] < hist[i - 1],
+        kv[i] < dv[i] and kv[i] > 20,
+        cv[i] >= upper_v[i] or (cv[i] < basis_v[i] and cv[i - 1] > basis_v[i]),
+        adx_trend, trend_dn, bear_ob, false_res,
+    ]
+    buy_score, sell_score = sum(bool(x) for x in buy_checks), sum(bool(x) for x in sell_checks)
+
+    long_sig = buy_score >= OPP_MIN_SCORE and (break_sup or retest_sup or false_sup or bull_ob) and trend_up
+    short_sig = sell_score >= OPP_MIN_SCORE and (break_res or retest_res or false_res or bear_ob) and trend_dn
+    if not (long_sig or short_sig):
+        return None
+    if long_sig:
+        score, direction, name = buy_score, "call", "شراء"
+        trig = "أوردر بلوك" if bull_ob else ("كسر كاذب للدعم" if false_sup else ("إعادة اختبار الدعم" if retest_sup else "كسر الدعم"))
+    else:
+        score, direction, name = sell_score, "put", "بيع"
+        trig = "أوردر بلوك" if bear_ob else ("كسر كاذب للمقاومة" if false_res else ("إعادة اختبار المقاومة" if retest_res else "كسر المقاومة"))
+    return {
+        "dir": direction,
+        "score": float(score * 12 + min(float(adx[i]), 40.0) / 10.0),
+        "why": f"اصطياد الفرص: {name} — تأكيد {score}/8 ({trig})",
+    }
+
+
 _FUNCS = {
     "range_bounce": _range_bounce,
     "trend_pullback": _trend_pullback,
     "stoch_engulf": _stoch_engulf,
     "waker_block": _waker_block,
+    "opportunity": _opportunity,
 }
 
 
