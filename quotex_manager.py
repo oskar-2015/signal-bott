@@ -39,7 +39,8 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 CONNECT_TIMEOUT = 40
-POOL_IDLE = 420          # ثوانٍ: نغلق اتصال المتابع إذا لم يُستخدم
+POOL_IDLE = 35           # ثوانٍ: مكتبة pyquotex تُعيد تدوير أي اتصال خامل بعد 60ث، فلا نبقيه أطول
+POOL_REUSE_MAX = 35      # لا نعيد استخدام اتصال مرّ على آخر استعمال له أكثر من هذا
 SETTLE_GRACE = 20        # ثوانٍ بعد انتهاء الصفقة نعتبرها معلّقة حتى يصل الرصيد
 STATS_TTL_OK = 180
 STATS_TTL_FAIL = 600
@@ -388,6 +389,9 @@ class QuotexCopyManager:
         async with self._lock_for(key):
             sig = hash((ssid or "", cookies or ""))
             entry = self._pool.get(key)
+            if entry and entry["sig"] == sig and entry["busy"] <= 0 and time.time() - entry["last"] > POOL_REUSE_MAX:
+                await self._drop(key)      # خامل: المكتبة تكون قد أعادت تدويره وفقدت مزامنة الوقت
+                entry = None
             if entry and entry["sig"] == sig:
                 alive = False
                 try:
@@ -404,8 +408,21 @@ class QuotexCopyManager:
             client, _, msg = await self._connect_any_host(ssid or "", cookies, user_id=user_id, bypass_cooldown=bypass_cooldown)
             if client is None:
                 return None, msg
+            await self._wait_ready(client)
             self._pool[key] = {"client": client, "busy": 1, "last": time.time(), "sig": sig}
             return client, "OK"
+
+    async def _wait_ready(self, client):
+        """ننتظر وصول وقت الخادم قبل أي صفقة (غيابه يسبب: timedelta seconds NoneType)."""
+        await asyncio.sleep(1.0)
+        for _ in range(10):
+            try:
+                ts = getattr(getattr(client.api, "timesync", None), "server_timestamp", 1)
+            except Exception:
+                return
+            if ts:
+                return
+            await asyncio.sleep(0.4)
 
     def _release(self, key):
         entry = self._pool.get(key)
@@ -527,8 +544,14 @@ class QuotexCopyManager:
                 profit = -amount
             elif result == "draw":
                 profit = 0.0
+            final_bal = None
+            try:
+                final_bal = await self._get_balance(client)
+            except Exception:
+                pass
             if result:
-                add_event(user_id, "trade_" + result, asset, direction, profit if profit is not None else 0.0, strategy or "", source)
+                add_event(user_id, "trade_" + result, asset, direction, profit if profit is not None else 0.0, strategy or "", source,
+                          note=(f"{final_bal:.2f}" if final_bal is not None else ""))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -705,17 +728,23 @@ class QuotexCopyManager:
             return await client.buy(amount=amount, asset=asset, direction=direction, duration=expiry)
 
     async def _buy(self, client, asset, direction, amount, expiry, time_mode="TIMER"):
-        try:
-            result = await self._buy_once(client, asset, direction, amount, expiry, time_mode)
-            if result[0]: return (True, result[1], asset)
-        except Exception as e:
-            print(f"Buy error: {e}", flush=True)
+        for attempt in range(2):
+            try:
+                result = await self._buy_once(client, asset, direction, amount, expiry, time_mode)
+                if result[0]:
+                    return (True, result[1], asset)
+                break
+            except Exception as e:
+                print(f"Buy error: {e}", flush=True)
+                if attempt == 0:
+                    await asyncio.sleep(1.5)     # غالباً وقت الخادم لم يصل بعد؛ نعيد مرة واحدة
         if asset.endswith("_otc"):
             alt = asset.replace("_otc", "")
             try:
                 result = await self._buy_once(client, alt, direction, amount, expiry, time_mode)
-                if result[0]: return (True, result[1], alt)
-            except:
+                if result[0]:
+                    return (True, result[1], alt)
+            except Exception:
                 pass
         return (False, "فشلت", asset)
 
@@ -781,7 +810,8 @@ class QuotexCopyManager:
                 print(f"[COPY] ✅ user {user_id} ({acct_label}): ${amount:.2f} opened", flush=True)
                 source = "auto" if strategy else "copy"
                 order_id = info.get("id", "N/A") if isinstance(info, dict) else "N/A"
-                add_event(user_id, "trade_open", actual_asset, direction, amount, strategy or "", source)
+                add_event(user_id, "trade_open", actual_asset, direction, amount, strategy or "", source,
+                          note=f"{balance - amount:.2f}")
                 item = self._add_pending(user_id, amount, time.time() + float(expiry))
                 self._track(asyncio.create_task(
                     self._resolve_trade(key, client, order_id, item, actual_asset, direction, strategy or "", source, balance)
