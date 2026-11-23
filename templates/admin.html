@@ -87,6 +87,10 @@
                 ('مرتبط — ' ~ ('تجريبي' if system.master_account == 'demo' else 'حقيقي')) if system.master_linked
                 else 'غير مرتبط: افتح تطبيق المدير وسجّل الدخول من تبويب السوق',
                 'مرتبط', 'غير مرتبط') }}
+      {% if system.master_invalid %}
+      {{ health(false, 'جلسة الماستر', 'منتهية أو مرفوضة من Quotex، فأوقف البوت محاولات الاتصال بها. افتح تطبيق المدير ثم تبويب السوق وسجّل الدخول من جديد لإعادة الربط.', 'سليمة', 'منتهية — أعد الربط', True) }}
+      <form action="/admin/recheck_master" method="POST" style="margin:6px 0 12px"><button class="btn small" type="submit">إعادة المحاولة مرة واحدة</button></form>
+      {% endif %}
       {{ health(system.telegram_ok,
                 'إعدادات تيليجرام',
                 'التوكن ومعرف القناة موجودان' if system.telegram_ok else 'أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في Render',
