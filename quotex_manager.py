@@ -30,7 +30,7 @@ os.environ['no_proxy'] = '127.0.0.1,localhost'
 
 from pyquotex.stable_api import Quotex
 from database import (
-    get_db, get_setting, get_secret_setting, get_session_plain, now_iso, add_event,
+    get_db, get_setting, set_setting, get_secret_setting, get_session_plain, now_iso, add_event, hours_since,
 )
 
 HOSTS_TO_TRY = ["quotex.com"]
@@ -38,6 +38,9 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+AUTH_REJECT_LIMIT = 2          # رفضان متتاليان للجلسة نفسها = جلسة منتهية
+OLD_SESSION_HOURS = 48         # جلسة أقدم من يومين: محاولة واحدة فقط، فإن رُفضت تُعتبر منتهية
+REJECT_WINDOW_SEC = 900        # نافذة تجميع حالات الرفض لكشف أن المشكلة من عنوان السيرفر لا من الجلسات
 CONNECT_TIMEOUT = 40
 POOL_IDLE = 35           # ثوانٍ: مكتبة pyquotex تُعيد تدوير أي اتصال خامل بعد 60ث، فلا نبقيه أطول
 POOL_REUSE_MAX = 35      # لا نعيد استخدام اتصال مرّ على آخر استعمال له أكثر من هذا
@@ -87,6 +90,48 @@ def _extract_ssid_string(obj):
                     return val
         except:
             pass
+    return None
+
+
+def is_auth_reject(msg):
+    """رفض مصادقة (جلسة منتهية/مرفوضة) وليس حظر 429 ولا مهلة ولا وضع راحة."""
+    m = str(msg or "").lower()
+    if any(w in m for w in ("429", "rate_limited", "rate limit", "too many", "timeout", "rest_mode", "cooldown", "no_session", "not_linked")):
+        return False
+    return any(w in m for w in ("rejected", "unauthorized", "not authorized", "invalid session", "invalid ssid", "token"))
+
+
+def master_session_invalid():
+    return get_setting("master_session_state", "ok") == "invalid"
+
+
+def master_session_reset():
+    set_setting("master_session_state", "ok")
+    set_setting("master_reject_count", "0")
+
+
+def note_master_ok():
+    if get_setting("master_reject_count", "0") != "0":
+        set_setting("master_reject_count", "0")
+
+
+def note_master_failure(err):
+    """يسجّل فشل اتصال الماستر. يعيد 'invalid' إن اعتُبرت الجلسة منتهية، و'ip' إن بدت المشكلة من عنوان السيرفر."""
+    if not is_auth_reject(err):
+        return None
+    if copy_manager.record_reject("master"):
+        return "ip"
+    try:
+        n = int(get_setting("master_reject_count", "0") or 0) + 1
+    except Exception:
+        n = 1
+    set_setting("master_reject_count", str(n))
+    limit = 1 if hours_since(get_setting("master_ssid_at", "")) > OLD_SESSION_HOURS else AUTH_REJECT_LIMIT
+    if n >= limit:
+        set_setting("master_session_state", "invalid")
+        set_setting("master_invalid_at", now_iso())
+        print(f"[SESSION] جلسة الماستر مرفوضة {n} مرات — لن نتصل بها حتى يُعاد الربط", flush=True)
+        return "invalid"
     return None
 
 
@@ -199,6 +244,8 @@ class QuotexCopyManager:
         # صفقات مفتوحة لم تُحسم نتيجتها بعد (حتى لا يُحسب مبلغها خسارة)
         self._open_trades = {}
         self._trade_seq = 0
+        self._auth_rejects = {}      # user_id -> (عدد الرفض, توقيع الجلسة)
+        self._reject_log = []        # (وقت, من) لكشف الرفض الجماعي
 
     # ---------- حماية 429 ----------
     def rate_limit_remaining(self):
@@ -341,6 +388,8 @@ class QuotexCopyManager:
                             pass
                     if user_id is not None and not bypass_cooldown:
                         self._fail_count[user_id] = 0
+                    if isinstance(user_id, int):
+                        self._auth_rejects.pop(user_id, None)
                     self.note_connect_ok()
                     return client, extracted, "OK"
                 last_error = str(msg)
@@ -356,6 +405,8 @@ class QuotexCopyManager:
             self.note_rate_limit()
         if user_id is not None and not bypass_cooldown:
             self._fail_count[user_id] = self._fail_count.get(user_id, 0) + 1
+        if isinstance(user_id, int) and is_auth_reject(last_error):
+            await self._note_user_reject(user_id, ssid)       # جلسة مرفوضة: لا نعيد المحاولة عليها إلى الأبد
         return None, None, last_error
 
     async def _safe_close(self, client):
@@ -365,6 +416,58 @@ class QuotexCopyManager:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
         cancel_client_tasks(client)
+
+    # ---------- جلسات منتهية: لا نتصل بها مراراً ----------
+    def record_reject(self, who):
+        """يسجّل رفضاً للمصادقة. إن تكرر من 3 جهات مختلفة خلال 15 دقيقة فالمشكلة من عنوان السيرفر لا من الجلسات."""
+        now = time.time()
+        self._reject_log = [(t, w) for t, w in self._reject_log if now - t < REJECT_WINDOW_SEC] + [(now, str(who))]
+        if len({w for _, w in self._reject_log}) >= 3:
+            if self.rate_limit_remaining() == 0:
+                print("[SESSION] رفض جماعي من Quotex — نعتبره حظراً على عنوان السيرفر وننتظر", flush=True)
+                self.note_rate_limit()
+            return True
+        return False
+
+    async def _note_user_reject(self, user_id, ssid):
+        sig = hash(ssid or "")
+        cnt, s = self._auth_rejects.get(user_id, (0, sig))
+        cnt = (cnt + 1) if s == sig else 1
+        self._auth_rejects[user_id] = (cnt, sig)
+        if self.record_reject(f"user{user_id}"):
+            return
+        key = None
+        try:
+            conn = get_db()
+            row = conn.execute("SELECT license_key FROM users WHERE id = ?", (user_id,)).fetchone()
+            conn.close()
+            key = row["license_key"] if row else None
+        except Exception:
+            pass
+        age = hours_since(get_setting(f"sess_at_{key}", "")) if key else 0.0
+        limit = 1 if age > OLD_SESSION_HOURS else AUTH_REJECT_LIMIT
+        if cnt >= limit:
+            await self._invalidate_user_session(user_id)
+
+    async def _invalidate_user_session(self, user_id):
+        msg = "🔌 انتهت جلسة حسابك في Quotex. افتح تبويب «السوق» وسجّل الدخول من جديد لإعادة الربط ثم شغّل التداول."
+        try:
+            conn = get_db()
+            conn.execute(
+                "UPDATE users SET quotex_ssid = NULL, quotex_cookies = NULL, is_copying = 0, is_auto_trading = 0, "
+                "settings_locked = 0, start_balance = NULL, last_notification = ?, balance_version = balance_version + 1 WHERE id = ?",
+                (msg, user_id),
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"[SESSION] invalidate failed: {e}", flush=True)
+        self._auth_rejects.pop(user_id, None)
+        self.clear_cache(user_id)
+        for k in list(self._pool.keys()):
+            if k[0] == user_id:
+                await self._drop(k)
+        print(f"[SESSION] user {user_id}: الجلسة مرفوضة — فُصل الحساب ولن نحاول الاتصال بها", flush=True)
 
     # ---------- مخزن اتصالات المتابعين ----------
     def _lock_for(self, key):
@@ -598,12 +701,16 @@ class QuotexCopyManager:
             ssid = None
         if not ssid and not cookies:
             return False, "master_not_linked"
+        if master_session_invalid():
+            return False, "master_session_invalid: جلسة الماستر منتهية، أعد ربطها من تطبيق المدير"
         if self.master_client:
             await self._safe_close(self.master_client)
             self.master_client = None
         client, _, msg = await self._connect_any_host(ssid or "", cookies, user_id="master")
         if client is None:
+            note_master_failure(msg)
             return False, msg
+        note_master_ok()
         acct = get_setting("master_account_type", "demo")
         await self._switch_account(client, acct)
         self.master_client = client

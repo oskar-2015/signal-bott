@@ -419,10 +419,26 @@ def _waker_block(df):
 # ───────────────────────── اصطياد الفرص (Op Sniper) ─────────────────────────
 OPP_MIN_SCORE = 5
 HISTORY_SECONDS = {"opportunity": 12600}     # 210 شمعة لمتوسط EMA 200
+NEED_CANDLES = {"opportunity": 210}
+LAST = {}                                    # آخر قراءة تشخيصية لكل استراتيجية (تظهر في السجل)
+
+
+def candles_needed(ids, base=80):
+    return max([base] + [NEED_CANDLES.get(i, 0) for i in ids])
 
 
 def history_for(ids, base=4800):
     return max([base] + [HISTORY_SECONDS.get(i, 0) for i in ids])
+
+
+def candles_needed(ids, base=80):
+    """عدد الشموع اللازم للاستراتيجيات النشطة."""
+    return max(base, history_for(ids, 0) // 60)
+
+
+# تشخيص: أقرب محاولة لاستراتيجية «اصطياد الفرص» في آخر فحص (تُطبع في السجل)
+DIAG = {}
+CURRENT_PAIR = [""]
 
 
 def _rma(s, n):
@@ -529,6 +545,16 @@ def _opportunity(df):
         adx_trend, trend_dn, bear_ob, false_res,
     ]
     buy_score, sell_score = sum(bool(x) for x in buy_checks), sum(bool(x) for x in sell_checks)
+    best_now = max(buy_score, sell_score)
+    if best_now >= DIAG.get("opportunity", {}).get("best", -1):
+        DIAG["opportunity"] = {
+            "pair": CURRENT_PAIR[0], "best": best_now, "buy": buy_score, "sell": sell_score,
+            "trend": "up" if trend_up else ("down" if trend_dn else "none"),
+            "trigger_long": bool(break_sup or retest_sup or false_sup or bull_ob),
+            "trigger_short": bool(break_res or retest_res or false_res or bear_ob),
+            "candles": n,
+        }
+    LAST["opportunity"] = (buy_score, sell_score, bool(trend_up), bool(trend_dn), n)
 
     long_sig = buy_score >= OPP_MIN_SCORE and (break_sup or retest_sup or false_sup or bull_ob) and trend_up
     short_sig = sell_score >= OPP_MIN_SCORE and (break_res or retest_res or false_res or bear_ob) and trend_dn

@@ -14,14 +14,14 @@ from flask import (
 from database import (
     init_db, get_db, get_setting, set_setting, get_secret_setting,
     set_secret_setting, save_user_session, clear_user_session, db_info,
-    get_events, last_event_id,
+    get_events, last_event_id, now_iso,
 )
 from license_manager import (
     generate_key, validate_key, get_all_licenses,
     deactivate_key, reactivate_key, delete_key, reset_device,
     is_key_valid, KEY_DURATION_OPTIONS,
 )
-from quotex_manager import copy_manager
+from quotex_manager import copy_manager, master_session_invalid, master_session_reset
 from assets import OTC_ASSETS, REAL_ASSETS, EXPIRY_OPTIONS
 from notify import send_telegram_text, telegram_configured
 import strategies
@@ -683,6 +683,8 @@ def api_admin_link_master():
     final_ssid = check.get("ssid", "") or ssid
     set_secret_setting("master_ssid", final_ssid)
     set_secret_setting("master_cookies", cookies)
+    set_setting("master_ssid_at", now_iso())          # متى رُبطت الجلسة (لمعرفة قِدمها)
+    master_session_reset()                              # جلسة جديدة: نسمح للبوت بمحاولة جديدة
     print(f"[LINK_MASTER] Saved ssid prefix={final_ssid[:20] if final_ssid else 'none'}", flush=True)
     return jsonify({"ok": True})
 
@@ -844,6 +846,7 @@ def system_status():
         "quotex_block_min": copy_manager.rate_limit_remaining() // 60 + (1 if copy_manager.rate_limit_remaining() else 0),
         "api_open": not ADMIN_API_TOKEN,
         "rest_mode": _safe_setting("quotex_rest", "0") == "1",
+        "master_invalid": _safe_setting("master_session_state", "ok") == "invalid",
         "weak_password": len(ADMIN_PASSWORD) < 10,
     }
 
@@ -954,6 +957,15 @@ def admin_reset_device():
     reset_device(request.form.get("key", ""))
     flash("✅ تم إعادة تعيين الجهاز", "success")
     return _back("keys")
+
+
+@app.route("/admin/recheck_master", methods=["POST"])
+@admin_required
+def admin_recheck_master():
+    master_session_reset()
+    set_setting("master_reject_count", "1")          # محاولة واحدة فقط: إن رُفضت عادت الجلسة «منتهية»
+    flash("✅ سيحاول البوت الاتصال بجلسة الماستر مرة واحدة الآن", "success")
+    return _back("status")
 
 
 @app.route("/admin/clear_master", methods=["POST"])

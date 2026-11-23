@@ -11,8 +11,11 @@ from waitress import serve
 from pyquotex.stable_api import Quotex
 
 from app import app as web_app
-from quotex_manager import copy_manager, guarded_connect, cancel_client_tasks
-from database import get_setting, set_setting, get_secret_setting
+from quotex_manager import (
+    copy_manager, guarded_connect, cancel_client_tasks,
+    master_session_invalid, note_master_failure, note_master_ok,
+)
+from database import get_setting, set_setting, get_secret_setting, hours_since
 from notify import send_telegram_text, telegram_configured
 import strategies
 
@@ -392,21 +395,36 @@ async def main_loop():
                     await asyncio.sleep(120)
                     continue
 
+                if master_session_invalid():
+                    # لا نتصل بجلسة منتهية: كل محاولة برمز قديم تزيد الضغط وقد تتسبب في حظر
+                    set_status("جلسة حساب المشرف منتهية أو مرفوضة — أعد الربط من تطبيق المدير (تبويب السوق) أو اضغط «إعادة المحاولة» في لوحة المشرف")
+                    await asyncio.sleep(30)
+                    continue
+
                 set_status("جاري الاتصال بـ Quotex...")
                 client, err = await connect_client()
                 if client is None:
                     consecutive_failures += 1
+                    verdict = note_master_failure(err)
+                    if verdict == "invalid":
+                        set_status("جلسة حساب المشرف مرفوضة من Quotex — أوقفنا محاولات الاتصال. أعد الربط من تطبيق المدير (تبويب السوق)")
+                        consecutive_failures = 0
+                        await asyncio.sleep(30)
+                        continue
                     if copy_manager.is_rate_limit_error(err) or copy_manager.rate_limit_remaining() > 0:
                         copy_manager.sniffed_429()
                     wait_s = backoff_seconds(consecutive_failures)
                     wait_s = max(wait_s, copy_manager.rate_limit_remaining())
                     wait_s += random.randint(0, 60)
-                    set_status(f"فشل الاتصال ({str(err)[:80]}) — محاولة بعد {wait_s // 60} دقيقة")
+                    age_h = hours_since(safe_setting("master_ssid_at", ""))
+                    age_txt = f" — عمر جلسة الماستر {age_h:.0f} ساعة" if age_h else ""
+                    set_status(f"فشل الاتصال ({str(err)[:80]}){age_txt} — محاولة بعد {wait_s // 60} دقيقة")
                     await asyncio.sleep(wait_s)
                     continue
                 consecutive_failures = 0
                 connected_at = time.time()
                 last_health = time.time()
+                note_master_ok()
                 copy_manager.note_connect_ok()
 
             # قائمة الأزواج المفتوحة (مخزنة 10 دقائق)

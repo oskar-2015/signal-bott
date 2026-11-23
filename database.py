@@ -421,6 +421,20 @@ def save_user_session(license_key, ssid, cookies, email):
         conn.commit()
     finally:
         conn.close()
+    try:
+        set_setting(f"sess_at_{license_key}", now_iso())      # متى رُبطت الجلسة (لمعرفة قِدمها)
+    except Exception:
+        pass
+
+
+def hours_since(iso_text):
+    """كم ساعة مضت على وقت محفوظ (0 إن كان غير معروف)."""
+    try:
+        from datetime import datetime
+        t = datetime.fromisoformat(str(iso_text).replace("Z", ""))
+        return max(0.0, (datetime.utcnow() - t).total_seconds() / 3600.0)
+    except Exception:
+        return 0.0
 
 
 def clear_user_session(license_key):
