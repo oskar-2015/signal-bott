@@ -50,9 +50,12 @@ BTN_TRIAL = "🎁 مفتاح تجريبي"
 BTN_VIP = "✅ التسجيل وVIP"
 BTN_PUBLIC = "📢 القناة العامة"
 BTN_GUIDES = "📚 الشروحات"
+BTN_ACCOUNT = "📊 حسابي"
+BTN_CONTACT = "💬 التواصل مع الأوسكار"
 
 MENU = {
     "keyboard": [[{"text": BTN_TRIAL}, {"text": BTN_VIP}],
+                 [{"text": BTN_ACCOUNT}, {"text": BTN_CONTACT}],
                  [{"text": BTN_PUBLIC}, {"text": BTN_GUIDES}]],
     "resize_keyboard": True,
 }
@@ -74,6 +77,13 @@ def _secret():
 
 def _vip_chat():
     return _env("QX_VIP_CHAT_ID")
+
+
+def _contact_link():
+    c = _env("QX_CONTACT")
+    if c.startswith("@"):
+        c = "https://t.me/" + c[1:]
+    return c
 
 
 def _admin_ids():
@@ -152,6 +162,16 @@ _TABLES = [
         vip_sent INTEGER DEFAULT 0,
         created_at TEXT,
         updated_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS qx_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        eid TEXT UNIQUE,
+        trader_id TEXT,
+        kind TEXT,
+        amount REAL DEFAULT 0,
+        created_at TEXT
     )
     """,
 ]
@@ -298,6 +318,7 @@ def give_trial(chat_id, u):
 def _make_invite(tg_id):
     chat = _vip_chat()
     if not chat:
+        print("[QX] invite link skipped: QX_VIP_CHAT_ID is empty", flush=True)
         return None
     chat_id = int(chat) if chat.lstrip("-").isdigit() else chat
     r = tg(
@@ -399,23 +420,228 @@ def check_id(chat_id, u, trader_id):
 # ═══════════════════════════════════════════════════════════════
 # معالجة الرسائل
 # ═══════════════════════════════════════════════════════════════
+def _record_event(eid, trader, kind, amount):
+    """يسجل حدث إيداع/سحب. الحدث المكرر (نفس eid) لا يُسجَّل مرتين."""
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO qx_events (eid, trader_id, kind, amount, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (eid, trader, kind, amount, now_iso()),
+        )
+        conn.commit()
+        return cur.rowcount != 0
+    finally:
+        conn.close()
+
+
+def trader_money(trader_id):
+    """(عدد الإيداعات، مجموعها، عدد السحوبات، مجموعها)"""
+    dep = _one(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS s FROM qx_events "
+        "WHERE trader_id = ? AND kind IN ('ftd', 'dep')", (trader_id,)) or {}
+    wd = _one(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS s FROM qx_events "
+        "WHERE trader_id = ? AND kind = 'withdrawal'", (trader_id,)) or {}
+    n, s = int(dep.get("n") or 0), _num(dep.get("s"))
+    if n == 0:
+        t = _one("SELECT deposit_amount FROM qx_traders WHERE trader_id = ?", (trader_id,)) or {}
+        first = _num(t.get("deposit_amount"))
+        if first > 0:
+            n, s = 1, first
+    return n, s, int(wd.get("n") or 0), _num(wd.get("s"))
+
+
+def key_expiry_text(key):
+    lic = _one("SELECT expires_at, is_active FROM licenses WHERE key = ?", (key,))
+    if not lic:
+        return None
+    if not lic.get("is_active"):
+        return "موقوف"
+    exp = lic.get("expires_at")
+    if not exp:
+        return "بلا تاريخ انتهاء"
+    try:
+        d = datetime.fromisoformat(exp)
+    except Exception:
+        return str(exp)[:10]
+    if d < datetime.utcnow():
+        return f"انتهى بتاريخ {exp[:10]}"
+    return f"ينتهي في {exp[:10]} (باقي {(d - datetime.utcnow()).days} يوماً)"
+
+
+def show_account(chat_id, u):
+    tid = u.get("trader_id")
+    t = _one("SELECT * FROM qx_traders WHERE trader_id = ?", (tid,)) if tid else None
+    if not t:
+        send(
+            chat_id,
+            "لم أربط حسابك بعد 🙂 أرسل لي رقم الـ ID الخاص بك في المنصة لأتحقق منه.\n\n"
+            "وإن لم تسجل بعد فاضغط زر <b>التسجيل وVIP</b>.",
+        )
+        return
+    n_dep, s_dep, n_wd, s_wd = trader_money(tid)
+    lines = [
+        "📊 <b>حسابك تحت وكالتنا</b>",
+        f"🆔 ID: <code>{tid}</code>",
+        "الحالة: " + ("مسجل ✅" if t.get("registered") else "غير مسجل ❌")
+        + " | " + ("أودعت ✅" if t.get("deposited") else "لم تودع بعد"),
+        f"💰 الإيداعات: {n_dep} بإجمالي {_money(s_dep)}$",
+        f"🏧 السحوبات: {n_wd} بإجمالي {_money(s_wd)}$",
+    ]
+    if u.get("vip_key"):
+        exp = key_expiry_text(u["vip_key"])
+        if exp:
+            lines.append(f"🔑 مفتاح التطبيق: {exp}")
+    lines.append("\nℹ️ الأرقام تصلنا من إشعارات المنصة وقد تتأخر دقائق.")
+    send(chat_id, "\n".join(lines))
+
+
+def show_contact(chat_id):
+    link = _contact_link()
+    if link:
+        send(chat_id, f"💬 للتواصل المباشر مع الأوسكار:\n{link}")
+    else:
+        send(chat_id, f"💬 تواصل معنا عبر قناتنا العامة:\n{PUBLIC_CHANNEL}")
+
+
+def vip_check(admin_chat):
+    """يفحص إعدادات قناة VIP ويرسل لك التقرير في تليجرام."""
+    chat = _vip_chat()
+    if not chat:
+        send(admin_chat, "❌ المتغير QX_VIP_CHAT_ID غير مضبوط في Render.", menu=False)
+        return
+    cid = int(chat) if chat.lstrip("-").isdigit() else chat
+    lines = [f"🔎 فحص قناة VIP (الرقم المحفوظ: {chat})"]
+    info = tg("getChat", chat_id=cid)
+    if not info.get("ok"):
+        lines.append(f"❌ البوت لا يرى هذه القناة: {info.get('description')}")
+        lines.append("الأرجح أن الرقم خطأ أو أن البوت ليس مشرفاً فيها.")
+        send(admin_chat, "\n".join(lines), menu=False)
+        return
+    res = info["result"]
+    lines.append(f"✅ القناة: {res.get('title')} (النوع: {res.get('type')})")
+    me = (tg("getMe").get("result") or {}).get("id")
+    mem = (tg("getChatMember", chat_id=cid, user_id=me).get("result") or {})
+    lines.append(f"حالة البوت: {mem.get('status')}")
+    if mem.get("status") == "administrator":
+        lines.append(f"صلاحية دعوة الأعضاء بالرابط: {'✅ مفعّلة' if mem.get('can_invite_users') else '❌ غير مفعّلة'}")
+    r = tg("createChatInviteLink", chat_id=cid, member_limit=1,
+           expire_date=int(time.time()) + 3600, name="test")
+    if r.get("ok"):
+        lines.append("✅ إنشاء رابط الدعوة نجح (حذفت رابط الاختبار).")
+        tg("revokeChatInviteLink", chat_id=cid, invite_link=r["result"]["invite_link"])
+    else:
+        lines.append(f"❌ إنشاء رابط الدعوة فشل: {r.get('description')}")
+    send(admin_chat, "\n".join(lines), menu=False)
+
+
+def _c(sql, params=()):
+    return int((_one(sql, params) or {}).get("c") or 0)
+
+
+def admin_stats(chat_id):
+    reg = _c("SELECT COUNT(*) AS c FROM qx_traders WHERE registered = 1")
+    dep = _c("SELECT COUNT(*) AS c FROM qx_traders WHERE deposited = 1")
+    conv = f"{dep * 100 / reg:.0f}%" if reg else "—"
+    s24 = (datetime.utcnow() - timedelta(hours=24)).isoformat()
+    s7 = (datetime.utcnow() - timedelta(days=7)).isoformat()
+    new24 = _c("SELECT COUNT(*) AS c FROM qx_traders WHERE registered = 1 AND created_at > ?", (s24,))
+    new7 = _c("SELECT COUNT(*) AS c FROM qx_traders WHERE registered = 1 AND created_at > ?", (s7,))
+    d = _one("SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS s FROM qx_events "
+             "WHERE kind IN ('ftd', 'dep')") or {}
+    w = _one("SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS s FROM qx_events "
+             "WHERE kind = 'withdrawal'") or {}
+    send(
+        chat_id,
+        "📊 <b>إحصائيات الوكالة</b>\n\n"
+        f"👥 المسجلون: {reg}  (آخر 24 ساعة: {new24} | آخر 7 أيام: {new7})\n"
+        f"💰 أودعوا: {dep}  (نسبة التحويل {conv})\n"
+        f"📥 عدد الإيداعات: {int(d.get('n') or 0)} بإجمالي {_money(d.get('s'))}$\n"
+        f"🏧 عدد السحوبات: {int(w.get('n') or 0)} بإجمالي {_money(w.get('s'))}$\n\n"
+        f"🤖 مستخدمو البوت: {_c('SELECT COUNT(*) AS c FROM qx_users')}\n"
+        f"🎁 أخذوا تجربة: {_c('SELECT COUNT(*) AS c FROM qx_users WHERE trial_key IS NOT NULL')}\n"
+        f"👑 أُرسل لهم VIP: {_c('SELECT COUNT(*) AS c FROM qx_users WHERE vip_sent = 1')}\n\n"
+        "ℹ️ مبالغ الإيداع والسحب تُحسب من الإشعارات التي وصلت بعد هذا التحديث.",
+        menu=False,
+    )
+
+
+def admin_list(chat_id):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT t.trader_id, t.registered, t.deposited, t.deposit_amount, t.created_at, "
+            "(SELECT COUNT(*) FROM qx_users u WHERE u.trader_id = t.trader_id) AS linked "
+            "FROM qx_traders t ORDER BY t.created_at DESC LIMIT 15"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        send(chat_id, "لا يوجد مسجلون بعد.", menu=False)
+        return
+    out = ["🗂 <b>آخر 15 حساباً</b> (🔗 = ربط حسابه بتليجرام)"]
+    for r in rows:
+        r = dict(r)
+        state = "أودع" if r.get("deposited") else ("مسجل" if r.get("registered") else "—")
+        amt = f" {_money(r.get('deposit_amount'))}$" if _num(r.get("deposit_amount")) > 0 else ""
+        link = " 🔗" if r.get("linked") else ""
+        out.append(f"• <code>{r['trader_id']}</code> — {state}{amt} — {str(r.get('created_at'))[:10]}{link}")
+    send(chat_id, "\n".join(out), menu=False)
+
+
+def admin_user(chat_id, trader_id):
+    t = _one("SELECT * FROM qx_traders WHERE trader_id = ?", (trader_id,))
+    if not t:
+        send(chat_id, "هذا الـ ID غير موجود عندنا.", menu=False)
+        return
+    u = _one("SELECT * FROM qx_users WHERE trader_id = ?", (trader_id,))
+    n_dep, s_dep, n_wd, s_wd = trader_money(trader_id)
+    lines = [
+        f"👤 ID: <code>{trader_id}</code>",
+        "الحالة: " + ("مسجل ✅" if t.get("registered") else "غير مسجل")
+        + " | " + ("أودع ✅" if t.get("deposited") else "لم يودع"),
+        f"أول إيداع: {_money(t.get('deposit_amount'))}$",
+        f"الإيداعات: {n_dep} ({_money(s_dep)}$) | السحوبات: {n_wd} ({_money(s_wd)}$)",
+    ]
+    if u:
+        lines.append(f"تليجرام: {html.escape(u.get('name') or '')} (<code>{u['tg_id']}</code>)")
+        lines.append("تجربة: " + ("نعم" if u.get("trial_key") else "لا")
+                     + " | VIP: " + ("أُرسل" if u.get("vip_sent") else "لم يُرسل"))
+        if u.get("vip_key"):
+            lines.append(f"المفتاح: {key_expiry_text(u['vip_key'])}")
+    else:
+        lines.append("لم يربط حسابه بتليجرام بعد.")
+    send(chat_id, "\n".join(lines), menu=False)
+
+
+def admin_resend(chat_id, trader_id):
+    t = _one("SELECT deposited FROM qx_traders WHERE trader_id = ?", (trader_id,))
+    u = _one("SELECT * FROM qx_users WHERE trader_id = ?", (trader_id,))
+    if not t or not t.get("deposited") or not u:
+        send(chat_id, "لا يمكن: الـ ID غير مودع أو لم يربط حسابه بتليجرام.", menu=False)
+        return
+    link = _make_invite(u["tg_id"])
+    if not link:
+        send(chat_id, "تعذّر إنشاء الرابط. جرّب /vipcheck", menu=False)
+        return
+    r = send(u["tg_id"], f"🔁 رابط VIP جديد (لك فقط، يعمل لمرة واحدة):\n{link}")
+    send(chat_id, "✅ أُرسل رابط جديد للمستخدم." if r.get("ok") else "❌ تعذّر إرسال الرسالة للمستخدم.", menu=False)
+
+
 def handle_admin(chat_id, text):
     parts = text.split()
     cmd = parts[0].lower()
     if cmd == "/stats":
-        def c(sql):
-            row = _one(sql)
-            return (row or {}).get("c", 0)
-        send(
-            chat_id,
-            "📊 الإحصائيات\n"
-            f"مسجلون (Postback): {c('SELECT COUNT(*) AS c FROM qx_traders WHERE registered = 1')}\n"
-            f"أودعوا: {c('SELECT COUNT(*) AS c FROM qx_traders WHERE deposited = 1')}\n"
-            f"مستخدمو البوت: {c('SELECT COUNT(*) AS c FROM qx_users')}\n"
-            f"أخذوا تجربة: {c('SELECT COUNT(*) AS c FROM qx_users WHERE trial_key IS NOT NULL')}\n"
-            f"أُرسل لهم VIP: {c('SELECT COUNT(*) AS c FROM qx_users WHERE vip_sent = 1')}",
-            menu=False,
-        )
+        admin_stats(chat_id)
+    elif cmd == "/list":
+        admin_list(chat_id)
+    elif cmd == "/user" and len(parts) == 2:
+        admin_user(chat_id, parts[1])
+    elif cmd == "/resend" and len(parts) == 2:
+        admin_resend(chat_id, parts[1])
+    elif cmd == "/vipcheck":
+        vip_check(chat_id)
     elif cmd == "/renew" and len(parts) == 2:
         u = _one("SELECT * FROM qx_users WHERE trader_id = ?", (parts[1],))
         if not u or not u.get("vip_key"):
@@ -433,7 +659,12 @@ def handle_admin(chat_id, text):
         send(chat_id, f"✅ تم تجديد المفتاح لمدة 30 يوماً (حتى {new_exp[:10]}).", menu=False)
         send(u["tg_id"], "✅ تم تجديد مفتاح التطبيق الخاص بك لمدة 30 يوماً. بالتوفيق!")
     else:
-        send(chat_id, "أوامر المشرف:\n/stats\n/renew رقم_الـID", menu=False)
+        send(
+            chat_id,
+            "أوامر المشرف:\n/stats — الإحصائيات\n/list — آخر الحسابات\n/user رقم_الـID — تفاصيل حساب\n"
+            "/renew رقم_الـID — تجديد مفتاح 30 يوماً\n/resend رقم_الـID — رابط VIP جديد\n/vipcheck — فحص القناة",
+            menu=False,
+        )
 
 
 def route_text(chat_id, u, name, text):
@@ -442,6 +673,10 @@ def route_text(chat_id, u, name, text):
     low = t.lower()
     if re.fullmatch(r"\d{5,12}", digits):
         check_id(chat_id, u, digits)
+    elif t == BTN_ACCOUNT or "حسابي" in t:
+        show_account(chat_id, u)
+    elif t == BTN_CONTACT or "تواصل" in t or "اوسكار" in t or "الأوسكار" in t:
+        show_contact(chat_id)
     elif t == BTN_TRIAL or "مفتاح" in t or "تجرب" in t or "trial" in low:
         give_trial(chat_id, u)
     elif t == BTN_VIP or "vip" in low or "تسجيل" in t or "اشتراك" in t or "انضم" in t:
@@ -473,7 +708,7 @@ def handle_message(msg):
     u = touch_user(tg_id, name)
     if text.startswith("/"):
         cmd = text.split()[0].lower()
-        if cmd in ("/stats", "/renew") and tg_id in _admin_ids():
+        if cmd in ("/stats", "/renew", "/vipcheck", "/list", "/user", "/resend", "/admin") and tg_id in _admin_ids():
             handle_admin(tg_id, text)
         else:
             send(tg_id, text_welcome(name))
@@ -586,6 +821,9 @@ def postback(secret):
             (trader, now, now),
         )
         prev = _one("SELECT deposited FROM qx_traders WHERE trader_id = ?", (trader,)) or {}
+        if status in ("ftd", "dep", "withdrawal"):
+            ev_amount = _num(data.get("sumwithdraw") if status == "withdrawal" else data.get("sumdep"))
+            _record_event((data.get("eid") or "").strip() or None, trader, status, ev_amount)
         if status in ("reg", "conf"):
             _exec(
                 "UPDATE qx_traders SET registered = 1, updated_at = ? WHERE trader_id = ?",
