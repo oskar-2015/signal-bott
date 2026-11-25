@@ -43,6 +43,12 @@ app.config["PERMANENT_SESSION_LIFETIME"] = 60 * 60 * 24 * 30
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
+try:
+    from referral_bot import register as _register_qx
+    _register_qx(app)
+except Exception as _e:
+    print("[QX] referral bot not loaded:", _e, flush=True)
+    
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # اختياري: إذا ضبطته تصبح واجهات /api/admin/* تحتاج هذا الرمز في الهيدر X-Admin-Token
 ADMIN_API_TOKEN = (os.environ.get("ADMIN_API_TOKEN") or "").strip()
