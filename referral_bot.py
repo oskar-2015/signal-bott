@@ -182,10 +182,21 @@ _TABLES = [
         created_at TEXT
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_qx_users_trader ON qx_users(trader_id)",
+    "CREATE INDEX IF NOT EXISTS idx_qx_events_trader ON qx_events(trader_id, kind)",
 ]
 
 _tables_ok = False
 _tables_lock = threading.Lock()
+
+
+def _db():
+    """اتصال بقاعدة البيانات، ويرفض العمل إذا كان Turso مضبوطاً لكنه غير متصل.
+    (في تلك الحالة يعمل المشروع على قاعدة محلية مؤقتة تضيع بياناتها، فلا نكتب فيها.)"""
+    info = db_info()
+    if info.get("configured") and info.get("mode") != "turso":
+        raise RuntimeError("Turso غير متصل حالياً")
+    return get_db()
 
 
 def ensure_tables():
@@ -195,7 +206,7 @@ def ensure_tables():
     with _tables_lock:
         if _tables_ok:
             return
-        conn = get_db()
+        conn = _db()
         try:
             for stmt in _TABLES:
                 conn.execute(stmt)
@@ -209,7 +220,7 @@ def ensure_tables():
 
 
 def _one(sql, params=()):
-    conn = get_db()
+    conn = _db()
     try:
         row = conn.execute(sql, params).fetchone()
         return dict(row) if row else None
@@ -218,7 +229,7 @@ def _one(sql, params=()):
 
 
 def _exec(sql, params=()):
-    conn = get_db()
+    conn = _db()
     try:
         conn.execute(sql, params)
         conn.commit()
@@ -430,7 +441,7 @@ def check_id(chat_id, u, trader_id):
 # ═══════════════════════════════════════════════════════════════
 def _record_event(eid, trader, kind, amount):
     """يسجل حدث إيداع/سحب. الحدث المكرر (نفس eid) لا يُسجَّل مرتين."""
-    conn = get_db()
+    conn = _db()
     try:
         cur = conn.execute(
             "INSERT OR IGNORE INTO qx_events (eid, trader_id, kind, amount, created_at) "
@@ -576,7 +587,7 @@ def admin_stats(chat_id):
 
 
 def admin_list(chat_id):
-    conn = get_db()
+    conn = _db()
     try:
         rows = conn.execute(
             "SELECT t.trader_id, t.registered, t.deposited, t.deposit_amount, t.created_at, "
@@ -691,14 +702,14 @@ SCHEDULE_NOTE = ""  # مثال: "المواعيد بتوقيت مكة المكر
 
 # معلومات الفريق: هذا هو المصدر الوحيد الذي يجيب منه الذكاء. عدّلها كما تشاء.
 AI_FACTS = """
-- الأوسكار: صاحب الفريق (اوسكار ).
+- الأوسكار: صاحب الفريق (الاسم المعروف في القناة والتطبيق).
 - المنصة: Quotex منصة تداول عبر الإنترنت، والتسجيل يتم عبر رابط فريقنا.
 - ما نقدمه: 50 كورساً تعليمياً من بينها كورس «أوسكار للتداول».
 - صفقات VIP يومياً في جلستين: الأولى 6:30 مساءً والثانية 10:30 مساءً.
 - بث مباشر الساعة 8:00 مساءً على تيك توك.
 - تطبيق oskarix: لنسخ الصفقات والتداول الآلي (خمس استراتيجيات).
 - مجاناً: القناة العامة، ومفتاح تجريبي ليوم واحد من البوت (مرة واحدة لكل حساب تليجرام).
-- للانضمام إلى VIP: التسجيل عبر رابط الفريق، https://broker-qx.pro/sign-up/?lid=2385298 ثم إرسال رقم الـ ID للبوت، ثم الإيداع في حسابه على المنصة، فيصله رابط VIP ومفتاح التطبيق تلقائياً.
+- للانضمام إلى VIP: التسجيل عبر رابط الفريق، ثم إرسال رقم الـ ID للبوت، ثم الإيداع في حسابه على المنصة، فيصله رابط VIP ومفتاح التطبيق تلقائياً.
 - مفتاح المشتركين صالح 30 يوماً ويُجدَّد ما دام الحساب فعّالاً ومسجلاً عبر فريقنا. لا تصفه بأنه دائم أو مدى الحياة.
 """
 
@@ -981,7 +992,7 @@ KEYWORD_INTENTS = [
     ("trial", ("مفتاح", "تجرب", "trial")),
     ("register", ("vip", "تسجيل", "اشتراك", "انضم")),
     ("public", ("قناة", "القناة")),
-    ("guides", ("شرح",)),
+    ("guides", ("شرح", "شروح")),
 ]
 
 
@@ -1111,6 +1122,30 @@ def handle_business_message(m):
     send_business(cid, chat_id, reply)
 
 
+BUSY_TEXT = "⚠️ الخدمة مشغولة مؤقتاً، حاول بعد قليل 🙏 أو تواصل مع الأوسكار مباشرة."
+
+
+def handle_without_db(chat_id, name, text):
+    """قاعدة البيانات غير متاحة: نكمل بالردود التي لا تحتاجها."""
+    t = text.strip()
+    if re.fullmatch(r"\d{5,12}", re.sub(r"[\s\-]", "", t)):
+        send_plain(chat_id, BUSY_TEXT)
+        return
+    intent = _intent(t, exact=True)
+    if not intent and len(t.split()) <= 3:
+        intent = _intent(t, exact=False)
+    if intent in ("account", "trial"):
+        send_plain(chat_id, BUSY_TEXT)
+    elif intent:
+        run_intent(intent, chat_id, {})
+    else:
+        ans = answer_free_text(("bot", chat_id), t, "bot")
+        if ans:
+            send_plain(chat_id, ans)
+        else:
+            send(chat_id, text_welcome(name))
+
+
 def handle_message(msg):
     chat = msg.get("chat", {})
     if chat.get("type") != "private":
@@ -1123,11 +1158,19 @@ def handle_message(msg):
     text = (msg.get("text") or "").strip()
     if not text:
         return
-    ensure_tables()
     if text.lower().startswith("/myid"):
         send(tg_id, f"رقم حسابك في تليجرام: <code>{tg_id}</code>", menu=False)
         return
-    u = touch_user(tg_id, name)
+    try:
+        ensure_tables()
+        u = touch_user(tg_id, name)
+    except Exception as e:
+        print("[QX] db unavailable:", type(e).__name__, str(e)[:150], flush=True)
+        if tg_id in _admin_ids() and text.startswith("/"):
+            send(tg_id, "⚠️ قاعدة البيانات غير متاحة الآن (راجع حصة Turso).", menu=False)
+        else:
+            handle_without_db(tg_id, name, text)
+        return
     if text.startswith("/"):
         cmd = text.split()[0].lower()
         if cmd in ("/stats", "/renew", "/vipcheck", "/list", "/user", "/resend", "/admin", "/aicheck", "/aioff", "/aion") and tg_id in _admin_ids():
@@ -1135,7 +1178,11 @@ def handle_message(msg):
         else:
             send(tg_id, text_welcome(name))
         return
-    route_text(tg_id, u, name, text)
+    try:
+        route_text(tg_id, u, name, text)
+    except Exception as e:
+        print("[QX] route error:", type(e).__name__, str(e)[:150], flush=True)
+        send_plain(tg_id, BUSY_TEXT)
 
 
 def handle_channel_post(post):
@@ -1224,6 +1271,61 @@ def _notify_deposit(trader_id):
         print("[QX] notify error:", type(e).__name__, str(e)[:200], flush=True)
 
 
+_pending_pb = deque(maxlen=1000)
+_pb_thread = {"started": False}
+
+
+def _process_postback(status, trader, data):
+    ensure_tables()
+    now = now_iso()
+    _exec(
+        "INSERT OR IGNORE INTO qx_traders (trader_id, created_at, updated_at) VALUES (?, ?, ?)",
+        (trader, now, now),
+    )
+    prev = _one("SELECT deposited FROM qx_traders WHERE trader_id = ?", (trader,)) or {}
+    if status in ("ftd", "dep", "withdrawal"):
+        ev_amount = _num(data.get("sumwithdraw") if status == "withdrawal" else data.get("sumdep"))
+        _record_event((data.get("eid") or "").strip() or None, trader, status, ev_amount)
+    if status in ("reg", "conf"):
+        _exec(
+            "UPDATE qx_traders SET registered = 1, updated_at = ? WHERE trader_id = ?",
+            (now, trader),
+        )
+    elif status in ("ftd", "dep"):
+        amt = _num(data.get("sumdep"))
+        _exec(
+            "UPDATE qx_traders SET registered = 1, deposited = 1, "
+            "deposit_amount = CASE WHEN deposit_amount IS NULL OR deposit_amount = 0 THEN ? ELSE deposit_amount END, "
+            "ftd_at = COALESCE(ftd_at, ?), updated_at = ? WHERE trader_id = ?",
+            (amt, now, now, trader),
+        )
+        if not prev.get("deposited"):
+            threading.Thread(target=_notify_deposit, args=(trader,), daemon=True).start()
+
+
+def _retry_loop():
+    while True:
+        time.sleep(60)
+        for _ in range(len(_pending_pb)):
+            item = _pending_pb.popleft()
+            try:
+                _process_postback(*item)
+                print(f"[QX] queued postback applied: status={item[0]} trader={item[1]}", flush=True)
+            except Exception:
+                _pending_pb.appendleft(item)
+                break
+
+
+def _queue_postback(status, trader, data):
+    """قاعدة البيانات متعطلة: نحتفظ بالحدث في الذاكرة ونعيد المحاولة كل دقيقة."""
+    _pending_pb.append((status, trader, dict(data)))
+    print(f"[QX] postback QUEUED (db down): status={status} trader={trader} "
+          f"sumdep={data.get('sumdep')} sumwithdraw={data.get('sumwithdraw')} eid={data.get('eid')}", flush=True)
+    if not _pb_thread["started"]:
+        _pb_thread["started"] = True
+        threading.Thread(target=_retry_loop, daemon=True).start()
+
+
 @bp.route("/postback/<secret>", methods=["GET", "POST"])
 def postback(secret):
     if not _secret() or not _same(secret, _secret()):
@@ -1233,42 +1335,19 @@ def postback(secret):
     data.update(request.form.to_dict())
     status = (data.get("status") or "").strip().lower()
     if not status:
-        for s in ("ftd", "dep", "reg", "conf", "withdrawal"):
-            if str(data.get(s, "")).lower() == "true":
-                status = s
+        for s_ in ("ftd", "dep", "reg", "conf", "withdrawal"):
+            if str(data.get(s_, "")).lower() == "true":
+                status = s_
                 break
     trader = (data.get("uid") or data.get("trader_id") or "").strip()
     print(f"[QX] postback status={status} trader={trader} sumdep={data.get('sumdep')}", flush=True)
     if not trader or trader == "0":
         return "OK"
     try:
-        ensure_tables()
-        now = now_iso()
-        _exec(
-            "INSERT OR IGNORE INTO qx_traders (trader_id, created_at, updated_at) VALUES (?, ?, ?)",
-            (trader, now, now),
-        )
-        prev = _one("SELECT deposited FROM qx_traders WHERE trader_id = ?", (trader,)) or {}
-        if status in ("ftd", "dep", "withdrawal"):
-            ev_amount = _num(data.get("sumwithdraw") if status == "withdrawal" else data.get("sumdep"))
-            _record_event((data.get("eid") or "").strip() or None, trader, status, ev_amount)
-        if status in ("reg", "conf"):
-            _exec(
-                "UPDATE qx_traders SET registered = 1, updated_at = ? WHERE trader_id = ?",
-                (now, trader),
-            )
-        elif status in ("ftd", "dep"):
-            amt = _num(data.get("sumdep"))
-            _exec(
-                "UPDATE qx_traders SET registered = 1, deposited = 1, "
-                "deposit_amount = CASE WHEN deposit_amount IS NULL OR deposit_amount = 0 THEN ? ELSE deposit_amount END, "
-                "ftd_at = COALESCE(ftd_at, ?), updated_at = ? WHERE trader_id = ?",
-                (amt, now, now, trader),
-            )
-            if not prev.get("deposited"):
-                threading.Thread(target=_notify_deposit, args=(trader,), daemon=True).start()
+        _process_postback(status, trader, data)
     except Exception as e:
         print("[QX] postback error:", type(e).__name__, str(e)[:200], flush=True)
+        _queue_postback(status, trader, data)
     return "OK"
 
 

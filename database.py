@@ -303,6 +303,9 @@ _SCHEMA = [
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # فهرس: يمنع قراءة جدول الأحداث كله عند كل استعلام من التطبيق (كان يستهلك حصة Turso)
+    "CREATE INDEX IF NOT EXISTS idx_trade_events_user ON trade_events(user_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_trade_logs_created ON trade_logs(created_at)",
 ]
 
 
@@ -382,11 +385,23 @@ _startup()
 # ═══════════════════════════════════════════════════════════════
 # الإعدادات والجلسات
 # ═══════════════════════════════════════════════════════════════
+_SETTING_CACHE = {}
+_SETTING_TTL = 20          # ثانية: نقرأ الإعداد من القاعدة مرة كل 20 ثانية بدل كل استدعاء
+_SETTING_MAX_LEN = 4000    # لا نخزن القيم الكبيرة (مثل صورة الخلفية)
+
+
 def get_setting(key, default=None):
+    hit = _SETTING_CACHE.get(key)
+    if hit and time.time() - hit[0] < _SETTING_TTL:
+        return hit[2] if hit[1] else default
     conn = get_db()
     try:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        found = bool(row)
+        value = row["value"] if row else None
+        if not found or value is None or len(str(value)) <= _SETTING_MAX_LEN:
+            _SETTING_CACHE[key] = (time.time(), found, value)
+        return value if found else default
     finally:
         conn.close()
 
@@ -400,6 +415,7 @@ def set_setting(key, value):
         conn.commit()
     finally:
         conn.close()
+    _SETTING_CACHE.pop(key, None)   # القراءة التالية تأخذ القيمة الجديدة فوراً
 
 
 def get_secret_setting(key):
