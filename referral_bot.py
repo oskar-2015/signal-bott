@@ -119,24 +119,40 @@ def tg(method, **payload):
         return {"ok": False, "description": "network error"}
 
 
-def send(chat_id, text, menu=True, preview=False):
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": not preview,
-    }
+_ctx = threading.local()
+
+
+def _biz_ctx(chat_id):
+    """معرّف اتصال الأعمال إن كنا نرد الآن داخل محادثة أعمال مع هذا المستخدم."""
+    cid = getattr(_ctx, "cid", None)
+    return cid if cid and getattr(_ctx, "chat", None) == chat_id else None
+
+
+def _send_raw(chat_id, payload, menu):
+    cid = _biz_ctx(chat_id)
+    if cid:
+        payload["business_connection_id"] = cid
+        r = tg("sendMessage", **payload)
+        if r.get("ok"):
+            _bot_sent.append((chat_id, (r.get("result") or {}).get("message_id")))
+        return r
     if menu:
         payload["reply_markup"] = MENU
     return tg("sendMessage", **payload)
+
+
+def send(chat_id, text, menu=True, preview=False):
+    return _send_raw(chat_id, {
+        "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+        "disable_web_page_preview": not preview,
+    }, menu)
 
 
 def send_plain(chat_id, text, menu=True):
     """نص عادي بلا تنسيق HTML (لردود الذكاء الاصطناعي)."""
-    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-    if menu:
-        payload["reply_markup"] = MENU
-    return tg("sendMessage", **payload)
+    return _send_raw(chat_id, {
+        "chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+    }, menu)
 
 
 def alert_admins(text):
@@ -168,6 +184,9 @@ _TABLES = [
         trial_at TEXT,
         vip_key TEXT,
         vip_sent INTEGER DEFAULT 0,
+        biz_conn TEXT,
+        biz_at TEXT,
+        bot_started INTEGER DEFAULT 0,
         created_at TEXT,
         updated_at TEXT
     )
@@ -210,6 +229,13 @@ def ensure_tables():
         try:
             for stmt in _TABLES:
                 conn.execute(stmt)
+            conn.commit()
+            # جداول أنشأتها نسخة سابقة: نضيف الأعمدة الجديدة (إن وُجدت أصلاً نتجاهل الخطأ)
+            for col in ("biz_conn TEXT", "biz_at TEXT", "bot_started INTEGER DEFAULT 0"):
+                try:
+                    conn.execute(f"ALTER TABLE qx_users ADD COLUMN {col}")
+                except Exception:
+                    pass
             conn.commit()
         finally:
             conn.close()
@@ -303,6 +329,67 @@ def touch_user(tg_id, name):
     return _one("SELECT * FROM qx_users WHERE tg_id = ?", (tg_id,))
 
 
+def _recent(ts, hours):
+    try:
+        return datetime.utcnow() - datetime.fromisoformat(ts) < timedelta(hours=hours)
+    except Exception:
+        return False
+
+
+def deliver(tg_id, text):
+    """يرسل لمستخدم بأفضل قناة متاحة: المحادثة الحالية، ثم البوت (إن سبق وبدأ معه)،
+    ثم محادثة الأعمال (تليجرام يسمح بالرد فيها خلال نحو 24 ساعة من آخر رسالة منه)."""
+    if _biz_ctx(tg_id):
+        return bool(send(tg_id, text, menu=False).get("ok"))
+    u = _one("SELECT bot_started, biz_conn, biz_at FROM qx_users WHERE tg_id = ?", (tg_id,)) or {}
+    order = []
+    if u.get("bot_started"):
+        order.append("bot")
+    if u.get("biz_conn") and _recent(u.get("biz_at"), 23):
+        order.append("biz")
+    if "bot" not in order:
+        order.append("bot")
+    for channel in order:
+        payload = {"chat_id": tg_id, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if channel == "biz":
+            payload["business_connection_id"] = u["biz_conn"]
+        else:
+            payload["reply_markup"] = MENU
+        r = tg("sendMessage", **payload)
+        if r.get("ok"):
+            if channel == "biz":
+                _bot_sent.append((tg_id, (r.get("result") or {}).get("message_id")))
+            return True
+    return False
+
+
+def note_business(tg_id, cid, u):
+    """نتذكر اتصال الأعمال الذي كلّمنا منه المستخدم، لنراسله عبره لاحقاً (خلال 24 ساعة)."""
+    if u.get("biz_conn") != cid or not _recent(u.get("biz_at"), 0.5):
+        _exec(
+            "UPDATE qx_users SET biz_conn = ?, biz_at = ?, updated_at = ? WHERE tg_id = ?",
+            (cid, now_iso(), now_iso(), tg_id),
+        )
+
+
+_grant_try = {}
+
+
+def maybe_grant_pending(u, tg_id):
+    """أودع ولم يصله رابط VIP (تعذّر الإرسال سابقاً): نرسله عند أول رسالة منه."""
+    tid = u.get("trader_id")
+    if not tid or u.get("vip_sent"):
+        return False
+    if time.time() - _grant_try.get(tg_id, 0) < 600:
+        return False
+    t = _one("SELECT deposited FROM qx_traders WHERE trader_id = ?", (tid,))
+    if not (t and t.get("deposited")):
+        return False
+    _grant_try[tg_id] = time.time()
+    return grant_vip(tg_id, tid)
+
+
 def give_trial(chat_id, u):
     if u.get("trial_key"):
         send(
@@ -360,7 +447,7 @@ def grant_vip(tg_id, trader_id):
     if not key:
         res = generate_key(VIP_HOURS)
         if not res.get("success"):
-            send(tg_id, "تم تأكيد إيداعك ✅ لكن تعذّر إنشاء المفتاح الآن، سيصلك خلال دقائق.")
+            deliver(tg_id, "تم تأكيد إيداعك ✅ لكن تعذّر إنشاء المفتاح الآن، سيصلك خلال دقائق.")
             alert_admins(f"فشل إنشاء مفتاح VIP للمستخدم {tg_id} (ID {trader_id}): {str(res.get('error'))[:200]}")
             return False
         key = res["key"]
@@ -372,7 +459,7 @@ def grant_vip(tg_id, trader_id):
     amount = _num(t.get("deposit_amount"))
     amount_line = f"💰 مبلغ إيداعك: <b>{_money(amount)}$</b>\n\n" if amount > 0 else "\n"
     if not link:
-        send(
+        deliver(
             tg_id,
             "🎉 <b>تم تأكيد إيداعك!</b>\n" + amount_line +
             f"🔑 مفتاح التطبيق:\n<code>{key}</code>\n\n"
@@ -380,7 +467,7 @@ def grant_vip(tg_id, trader_id):
         )
         alert_admins(f"تعذّر إنشاء رابط VIP للمستخدم {tg_id} (ID {trader_id}). تحقق أن البوت مشرف في القناة وأن QX_VIP_CHAT_ID صحيح.")
         return False
-    r = send(
+    ok = deliver(
         tg_id,
         "🎉 <b>مبروك! تم تأكيد إيداعك</b>\n" + amount_line +
         f"👑 رابط الانضمام إلى VIP (يعمل لمرة واحدة، لك فقط):\n{link}\n\n"
@@ -388,12 +475,14 @@ def grant_vip(tg_id, trader_id):
         f"<code>{key}</code>\n\n"
         f"📘 شرح التطبيق: {LINK_APP_GUIDE}",
     )
-    if r.get("ok"):
+    if ok:
         _exec(
             "UPDATE qx_users SET vip_sent = 1, updated_at = ? WHERE tg_id = ?",
             (now_iso(), tg_id),
         )
         return True
+    alert_admins(f"المستخدم {tg_id} (ID {trader_id}) أودع لكن تعذّر إرسال رابط VIP له الآن. "
+                 f"سيصله تلقائياً عند أول رسالة منه، أو أرسل /resend {trader_id}.")
     return False
 
 
@@ -644,8 +733,8 @@ def admin_resend(chat_id, trader_id):
     if not link:
         send(chat_id, "تعذّر إنشاء الرابط. جرّب /vipcheck", menu=False)
         return
-    r = send(u["tg_id"], f"🔁 رابط VIP جديد (لك فقط، يعمل لمرة واحدة):\n{link}")
-    send(chat_id, "✅ أُرسل رابط جديد للمستخدم." if r.get("ok") else "❌ تعذّر إرسال الرسالة للمستخدم.", menu=False)
+    ok = deliver(u["tg_id"], f"🔁 رابط VIP جديد (لك فقط، يعمل لمرة واحدة):\n{link}")
+    send(chat_id, "✅ أُرسل رابط جديد للمستخدم." if ok else "❌ تعذّر إرسال الرسالة للمستخدم (لم يراسلنا منذ أكثر من 24 ساعة).", menu=False)
 
 
 def handle_admin(chat_id, text):
@@ -684,7 +773,7 @@ def handle_admin(chat_id, text):
         new_exp = (base + timedelta(hours=VIP_HOURS)).isoformat()
         _exec("UPDATE licenses SET expires_at = ?, is_active = 1 WHERE key = ?", (new_exp, u["vip_key"]))
         send(chat_id, f"✅ تم تجديد المفتاح لمدة 30 يوماً (حتى {new_exp[:10]}).", menu=False)
-        send(u["tg_id"], "✅ تم تجديد مفتاح التطبيق الخاص بك لمدة 30 يوماً. بالتوفيق!")
+        deliver(u["tg_id"], "✅ تم تجديد مفتاح التطبيق الخاص بك لمدة 30 يوماً. بالتوفيق!")
     else:
         send(
             chat_id,
@@ -740,8 +829,7 @@ def _allowed_links():
 def _trial_hint(channel):
     if channel == "bot":
         return "اضغط زر «🎁 مفتاح تجريبي» في الأسفل"
-    bot = _bot_link() or "البوت"
-    return f"افتح البوت {bot} واضغط «🎁 مفتاح تجريبي»"
+    return "اكتب لي «مفتاح تجريبي» وأرسله لك هنا مباشرة"
 
 
 def _system_prompt(channel, first):
@@ -761,7 +849,7 @@ def _system_prompt(channel, first):
 1. لا تعد بأرباح ولا تذكر أرقام أرباح ولا تقل «مضمون» ولا «بدون خسارة». التداول فيه مخاطرة وقد يخسر الشخص رأس ماله؛ اذكر ذلك بجملة قصيرة عندما يسأل عن الربح أو الإيداع.
 2. لا تقدّم نصيحة مالية شخصية (لا تقل كم يودع ولا أي صفقة يفتح).
 3. لا تخترع معلومات. إن لم تجد الجواب أعلاه فقل إنك لا تعرف واقترح التواصل مع الأوسكار.
-4. أنت لا تنشئ مفاتيح ولا روابط دعوة ولا تتحقق من حسابات. للمفتاح التجريبي: {_trial_hint(channel)}. للتحقق من الحساب يرسل الشخص رقم الـ ID للبوت.
+4. أنت لا تنشئ مفاتيح ولا روابط دعوة ولا تتحقق من حسابات. للمفتاح التجريبي: {_trial_hint(channel)}. للتحقق من الحساب يرسل الشخص رقم الـ ID هنا في المحادثة.
 5. لا تطلب كلمات سر ولا بيانات حساب ولا بطاقات أبداً، وإن أرسلها الشخص فانصحه بعدم مشاركتها.
 6. استخدم فقط الروابط التالية ولا تكتب أي رابط آخر:
 {links}
@@ -893,7 +981,7 @@ def ai_reply(key, text, channel):
         return None
     hist = _get_hist(key)
     contents = hist + [{"role": "user", "parts": [{"text": text[:800]}]}]
-    system = _system_prompt(channel, first=not hist)
+    system = _system_prompt(channel, first=(not hist) and channel != "business")
     last = "error"
     for model in _gemini_models():
         kind, out = _gemini_request(model, system, contents)
@@ -948,7 +1036,6 @@ def ai_check(admin_chat):
 # ----- الردود المخزنة (تعمل دائماً، وهي البديل عند توقف الذكاء) -----
 def faq_answer(text, channel):
     t = text.lower()
-    bot = _bot_link() or "البوت"
     trial = _trial_hint(channel)
     sched = " " + SCHEDULE_NOTE if SCHEDULE_NOTE else ""
     items = [
@@ -966,7 +1053,7 @@ def faq_answer(text, channel):
         (("مفتاح", "تجرب"),
          f"المفتاح التجريبي صالح ليوم واحد (مرة واحدة لكل حساب تليجرام). {trial}."),
         (("vip", "فيب", "انضم", "اشتراك", "تسجيل", "سجل"),
-         f"للانضمام إلى VIP: سجّل عبر رابط فريقنا {REF_LINK} ثم أرسل رقم الـ ID للبوت {bot}، وبعد الإيداع يصلك رابط VIP ومفتاح التطبيق تلقائياً."),
+         f"للانضمام إلى VIP: سجّل عبر رابط فريقنا فقط {REF_LINK} ولا توثّق حسابك الآن، ثم أرسل لي رقم الـ ID هنا لأتأكد منه، وبعد الإيداع يصلك رابط VIP ومفتاح التطبيق تلقائياً."),
         (("سعر", "تكلفة", "كم يكلف", "مجان"),
          "القناة العامة والمفتاح التجريبي مجانيان. أما VIP فيكون بالتسجيل عبر رابط الفريق والإيداع في حسابك على المنصة."),
     ]
@@ -1008,11 +1095,14 @@ def _intent(t, exact):
     return None
 
 
-def run_intent(intent, chat_id, u):
+def run_intent(intent, chat_id, u, channel="bot"):
     if intent == "account":
         show_account(chat_id, u)
     elif intent == "contact":
-        show_contact(chat_id)
+        if channel == "business":
+            send_plain(chat_id, "تم تسجيل رسالتك وسيطّلع عليها الأوسكار قريباً 🙏", menu=False)
+        else:
+            show_contact(chat_id)
     elif intent == "trial":
         give_trial(chat_id, u)
     elif intent == "register":
@@ -1023,7 +1113,11 @@ def run_intent(intent, chat_id, u):
         send(chat_id, text_guides())
 
 
-def route_text(chat_id, u, name, text):
+BIZ_DEFAULT = ("أهلاً بك 👋 اترك سؤالك هنا وسيطّلع عليه الأوسكار.\n"
+               "للتجربة المجانية اكتب «مفتاح تجريبي»، وللتسجيل والانضمام إلى VIP اكتب «تسجيل».")
+
+
+def route_text(chat_id, u, name, text, channel="bot"):
     t = text.strip()
     digits = re.sub(r"[\s\-]", "", t)
     if re.fullmatch(r"\d{5,12}", digits):
@@ -1033,15 +1127,18 @@ def route_text(chat_id, u, name, text):
     if not intent and len(t.split()) <= 3:
         intent = _intent(t, exact=False)   # كلمات قصيرة فقط تشغّل الإجراءات مباشرة
     if intent:
-        run_intent(intent, chat_id, u)
+        run_intent(intent, chat_id, u, channel)
         return
-    ans = answer_free_text(("bot", chat_id), t, "bot")
+    key = ("biz" if channel == "business" else "bot", chat_id)
+    ans = answer_free_text(key, t, channel)
     if ans:
         send_plain(chat_id, ans)
         return
     intent = _intent(t, exact=False)       # رسالة طويلة ولا ذكاء ولا رد مخزن
     if intent:
-        run_intent(intent, chat_id, u)
+        run_intent(intent, chat_id, u, channel)
+    elif channel == "business":
+        send_plain(chat_id, BIZ_DEFAULT)
     else:
         send(chat_id, text_welcome(name))
 
@@ -1110,22 +1207,40 @@ def handle_business_message(m):
         return
     if time.time() < _biz_pause.get(chat_id, 0):
         return
-    key = ("biz", chat_id)
-    reply = answer_free_text(key, text, "business")
-    if not reply:
-        reply = ("أهلاً بك 👋 اترك سؤالك هنا وسيطّلع عليه الأوسكار.\n"
-                 f"وللتجربة المجانية والتسجيل: {_trial_hint('business')}.")
-    if not _get_hist(key) and time.time() - _greeted.get(chat_id, 0) > 6 * 3600:
-        if "المساعد الآلي" not in reply:
-            reply = "أنا المساعد الآلي لفريق الأوسكار 🤖\n" + reply
+    name = (sender.get("first_name") or "صديقي").strip()
+    _ctx.cid, _ctx.chat = cid, chat_id      # كل ما يرسله البوت الآن يخرج داخل هذه المحادثة
+    try:
+        _business_reply(cid, chat_id, name, text)
+    finally:
+        _ctx.cid, _ctx.chat = None, None
+
+
+def _business_reply(cid, chat_id, name, text):
+    if time.time() - _greeted.get(chat_id, 0) > 6 * 3600:
+        send_plain(chat_id, "👋 أهلاً! أنا المساعد الآلي لفريق الأوسكار، أرد عليك الآن وسيطّلع الأوسكار على المحادثة لاحقاً.",
+                   menu=False)
     _greeted[chat_id] = time.time()
-    send_business(cid, chat_id, reply)
+    try:
+        ensure_tables()
+        u = touch_user(chat_id, name)
+        note_business(chat_id, cid, u)
+    except Exception as e:
+        print("[QX] db unavailable (business):", type(e).__name__, str(e)[:150], flush=True)
+        handle_without_db(chat_id, name, text, "business")
+        return
+    try:
+        if maybe_grant_pending(u, chat_id):
+            return
+        route_text(chat_id, u, name, text, "business")
+    except Exception as e:
+        print("[QX] business route error:", type(e).__name__, str(e)[:150], flush=True)
+        send_plain(chat_id, BUSY_TEXT, menu=False)
 
 
 BUSY_TEXT = "⚠️ الخدمة مشغولة مؤقتاً، حاول بعد قليل 🙏 أو تواصل مع الأوسكار مباشرة."
 
 
-def handle_without_db(chat_id, name, text):
+def handle_without_db(chat_id, name, text, channel="bot"):
     """قاعدة البيانات غير متاحة: نكمل بالردود التي لا تحتاجها."""
     t = text.strip()
     if re.fullmatch(r"\d{5,12}", re.sub(r"[\s\-]", "", t)):
@@ -1137,11 +1252,14 @@ def handle_without_db(chat_id, name, text):
     if intent in ("account", "trial"):
         send_plain(chat_id, BUSY_TEXT)
     elif intent:
-        run_intent(intent, chat_id, {})
+        run_intent(intent, chat_id, {}, channel)
     else:
-        ans = answer_free_text(("bot", chat_id), t, "bot")
+        key = ("biz" if channel == "business" else "bot", chat_id)
+        ans = answer_free_text(key, t, channel)
         if ans:
             send_plain(chat_id, ans)
+        elif channel == "business":
+            send_plain(chat_id, BIZ_DEFAULT)
         else:
             send(chat_id, text_welcome(name))
 
@@ -1171,6 +1289,11 @@ def handle_message(msg):
         else:
             handle_without_db(tg_id, name, text)
         return
+    try:
+        if not u.get("bot_started"):
+            _exec("UPDATE qx_users SET bot_started = 1 WHERE tg_id = ?", (tg_id,))
+    except Exception as e:
+        print("[QX] bot_started update failed:", type(e).__name__, flush=True)
     if text.startswith("/"):
         cmd = text.split()[0].lower()
         if cmd in ("/stats", "/renew", "/vipcheck", "/list", "/user", "/resend", "/admin", "/aicheck", "/aioff", "/aion") and tg_id in _admin_ids():
@@ -1179,6 +1302,8 @@ def handle_message(msg):
             send(tg_id, text_welcome(name))
         return
     try:
+        if maybe_grant_pending(u, tg_id):
+            return
         route_text(tg_id, u, name, text)
     except Exception as e:
         print("[QX] route error:", type(e).__name__, str(e)[:150], flush=True)
